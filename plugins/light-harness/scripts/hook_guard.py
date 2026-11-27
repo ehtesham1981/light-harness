@@ -38,6 +38,21 @@ PRE_APPROVAL = ("Draft", "Initialize", "Plan")
 OWNED_RE = re.compile(r"harness:(" + "|".join(map(re.escape, H.OWNED_BLOCKS)) + r")\b|^Status:", re.M)
 
 
+REVIEW_AGENTS = {"light-harness:reviewer": "reviewer", "reviewer": "reviewer",
+                 "light-harness:sweeper": "sweeper", "sweeper": "sweeper"}
+WRITE_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
+
+
+def review_agent(agent_type) -> str | None:
+    """'reviewer' | 'sweeper' for those agents' calls, else None."""
+    return None
+
+
+def review_agent_rules(role: str, p: Path) -> None:
+    """Block a reviewer or sweeper write outside its allowed files."""
+    return None
+
+
 CTX: dict = {}  # this tool call: common dir, task, session, tool, agent type (for telemetry)
 
 

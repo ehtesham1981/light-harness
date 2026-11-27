@@ -518,7 +518,7 @@ def load_figures(ev: list[dict]) -> dict | None:
 
 
 def kpis(trails: dict, finished: set, events: list[dict], now: float | None = None,
-         issue_rounds: dict | None = None) -> dict:
+         issue_rounds: dict | None = None, levels: dict | None = None) -> dict:
     """KPIs from the audit trails ({task: [(epoch, subject), ...]} oldest first, available for every
     task ever run here) and the event log (richer, from 1.5.0 on). `issue_rounds` ({task: the issues
     table each time a review started and at each verdict, oldest first}) gives the same-class-reopened

@@ -2643,6 +2643,81 @@ def check_plan(text: str) -> list[str]:
     return p + sweep_plan_problems(text)
 
 
+# --- task levels, review rounds and the review tree (#22) ----------------------
+LEVELS = ("small", "standard", "critical")
+SMALL_QUESTION_CAP = 5
+SMALL_SAMPLE_CAP = 200
+GOLDEN_LIMIT = 200 * 1024          # bytes
+FOLLOW_UP_ROUND = 3
+REVIEW_TREE = "review-tree.json"   # file in the `harness: review-requested` audit-trail commit
+
+
+def task_level(text: str | None = None) -> str:
+    """'small' | 'standard' | 'critical' from §1's `**Level:**` line. No line, the placeholder or an
+    unknown value -> 'standard'."""
+    return "standard"
+
+
+def level_problems(text: str) -> list[str]:
+    """[] unless the Level value is filled and not one of LEVELS."""
+    return []
+
+
+def open_questions(text: str | None = None) -> list[str]:
+    """Top-level filled bullets in §6, in order."""
+    return []
+
+
+def small_plan_problems(text: str) -> list[str]:
+    """The small-task caps on §6 questions and §8.4 sweep entries ([] unless the level is small)."""
+    return []
+
+
+def failsafe_problems(text: str) -> list[str]:
+    """[Invariant] rules whose Unacceptable failure is a skip, reuse, cache or not-run, without `Fail-safe:`."""
+    return []
+
+
+def oversized_test_files(files: list[str], root: Path | None = None) -> list[tuple[str, int]]:
+    """(path, bytes) for each existing file larger than GOLDEN_LIMIT, in order."""
+    return []
+
+
+def review_round(text: str | None = None) -> int:
+    """1 + the number of status-log lines containing '→ Rework'."""
+    return 1
+
+
+def issue_direction(row: dict) -> str | None:
+    """'more work' | 'wrong result' | None, from any cell of an issues row."""
+    return None
+
+
+def follow_ups(rows: list[dict]) -> list[dict]:
+    """The issues rows whose status is Follow-up."""
+    return []
+
+
+def gh_issue_command(slug: str, round_: int, row: dict) -> str:
+    """`gh issue create --title <q> --body <q>` with shlex-quoted title and body."""
+    return ""
+
+
+def review_tree_record() -> str:
+    """JSON {"files": {path: [raw blob id, exec bit]}} of the worktree, for the review-requested record."""
+    return "{}"
+
+
+def review_tree_changes() -> tuple[list[str], str]:
+    """(sorted changed paths since Review began, how compared: 'raw' | 'git tree' | 'error')."""
+    return [], "raw"
+
+
+def task_levels(slugs) -> dict:
+    """{slug: {"level": str, "questions": int | None}} for `metrics`."""
+    return {}
+
+
 def approval_state(text: str | None = None):
     """Return (ok, message, log_index)."""
     row = latest("harness: plan-approved")
