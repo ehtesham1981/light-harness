@@ -2785,22 +2785,37 @@ def human_size(n: int) -> str:
 
 def review_round(text: str | None = None) -> int:
     """1 + the number of status-log lines containing '→ Rework'."""
-    return 1
+    return 1 + sum("→ Rework" in line for line in block("status-log", text).splitlines())
+
+
+_DIRECTION = re.compile(r"\bdirection\s*:\s*(more work|wrong result)\b", re.I)
 
 
 def issue_direction(row: dict) -> str | None:
     """'more work' | 'wrong result' | None, from any cell of an issues row."""
+    for cell in row.values():
+        m = _DIRECTION.search(str(cell))
+        if m:
+            return m.group(1).lower()
     return None
+
+
+def is_follow_up(status: str) -> bool:
+    return re.sub(r"[\s_-]+", "-", status.strip().lower()) == "follow-up"
 
 
 def follow_ups(rows: list[dict]) -> list[dict]:
     """The issues rows whose status is Follow-up."""
-    return []
+    return [r for r in rows if is_follow_up(r.get("status", ""))]
 
 
 def gh_issue_command(slug: str, round_: int, row: dict) -> str:
     """`gh issue create --title <q> --body <q>` with shlex-quoted title and body."""
-    return ""
+    desc = row.get("description", "")
+    title = f"[{slug}] {row.get('id', '')}: {row.get('area', '')}: {desc[:60]}"
+    body = (f"{desc} — Severity: {row.get('severity', '')}; Direction: {issue_direction(row) or '-'}; "
+            f"Ref: {row.get('ref', '')}. Follow-up from light-harness task {slug}, review round {round_}.")
+    return f"gh issue create --title {shlex.quote(title)} --body {shlex.quote(body)}"
 
 
 def review_tree_record() -> str:
@@ -4002,7 +4017,8 @@ def cmd_status(args):
         cache = f"unknown ({e})"
     print(f"Status:    {st}\nLevel:     {task_level(text)}\nPlan hash: {plan_hash(text)}\nApproval:  {'✓ ' if ok else '✗ '}{msg}\n"
           f"Red gate:  {'✓ ' if rg_ok else '✗ '}{rg_msg}\nVerify:    {cache}\n"
-          f"ACs:       {', '.join(acs(text)) or 'none'}\n"
+          + (f"Review:    round {review_round(text)}\n" if st in ("Build", "Review", "Rework", "Done") else "")
+          + f"ACs:       {', '.join(acs(text)) or 'none'}\n"
           + (f"Sweeps:    {', '.join(swept)} (each needs an independent sweep; up to "
              f"{parallel_limit(load_config())} sweepers at once)\n" if swept else "")
           + f"Contract:  {CONTRACT}\nNext:      {nxt}")
@@ -4191,17 +4207,30 @@ def cmd_verdict(args):
     if get_status(text) != "Review":
         die(f"status is {get_status(text)}; verdicts are recorded in Review")
     rows = table_rows("issues", text)
-    unresolved, blocking, illegal = [], [], []
+    round_ = review_round(text)
+    unresolved, blocking, illegal, fus = [], [], [], []
     for r in rows:
         r += [""] * (6 - len(r))
         iid, sev, st = r[0], r[1].lower(), r[2].lower()
+        fu = is_follow_up(st)
         if sev not in ("critical", "high", "medium", "low"):
             illegal.append(f"{iid}: unknown severity '{r[1]}'")
-        if st not in ("open", "fixed", "resolved", "won't fix", "wont fix"):
+        if st not in ("open", "fixed", "resolved", "won't fix", "wont fix") and not fu:
             illegal.append(f"{iid}: unknown status '{r[2]}'")
         if st.startswith("won") and sev != "low":
             illegal.append(f"{iid}: Won't fix is only allowed for Low severity")
-        if st != "resolved" and not st.startswith("won"):
+        if fu and round_ < FOLLOW_UP_ROUND:
+            illegal.append(f"{iid}: Follow-up is allowed from review round {FOLLOW_UP_ROUND} (this is round {round_})")
+        if sev in BLOCKING_SEVERITIES:  # #22: severity follows the failure direction
+            d = issue_direction(dict(enumerate(r)))
+            if d == "more work":
+                illegal.append(f"{iid}: a {r[1]} issue with Direction: more work must be Low")
+            elif d is None:
+                illegal.append(f"{iid}: a {r[1]} issue must state its failure direction (Direction: wrong result, "
+                               "or Direction: more work and Low)")
+        if fu:
+            fus.append(iid)  # recorded for a follow-up issue; never blocks, never "unresolved"
+        elif st != "resolved" and not st.startswith("won"):
             unresolved.append(iid)
             if sev in BLOCKING_SEVERITIES:
                 blocking.append(f"{iid} ({r[1]}, {r[2]})")
@@ -4239,7 +4268,18 @@ def cmd_verdict(args):
             f"Issues: {len(rows)} logged, {len(unresolved)} unresolved"
             + (f" (blocking: {', '.join(blocking)})" if blocking else "")
             + (f"; open Low: {', '.join(open_low)}" if open_low and args.result == "pass" else "")
-            + (f"  \nSuite and probes: {verdict_source(LAST_VERIFY)}" if args.result == "pass" else ""))
+            + (f"; follow-ups: {', '.join(fus)}" if fus else "")
+            + (f"  \nSuite and probes: {verdict_source(LAST_VERIFY)}" if args.result == "pass" else "")
+            + f"  \nReview round: {round_}")
+    follow = ""
+    if fus and args.result == "pass":
+        slug = task_slug()
+        items = []
+        for fr in follow_ups(issue_rows(text)):
+            items.append(f"- {fr['id']} ({fr.get('severity', '')}, {issue_direction(fr) or '-'}, {fr.get('area', '')}): "
+                         f"{fr.get('description', '')}\n```sh\n{gh_issue_command(slug, round_, fr)}\n```")
+        follow = ("**Follow-ups** (not blocking; create each with the command below)\n" + "\n".join(items))
+        body += "\n\n" + follow
     set_block("verdict", body)
     write_status(new, f"verdict {args.result} by {args.by}")
     earlier = trail()
@@ -4252,6 +4292,8 @@ def cmd_verdict(args):
     print(f"✓ Verdict {args.result.upper()} → Status {new}"
           + (". Next: commit the reviewed work on the task branch, then `finish-task`." if new == "Done"
              else ". Next: /task-implement to fix the issues, then /task-review."))
+    if follow:
+        print("\n" + follow)
 
 
 def trail(slug: str | None = None) -> list:
