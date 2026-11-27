@@ -2766,7 +2766,21 @@ def failsafe_problems(text: str) -> list[str]:
 
 def oversized_test_files(files: list[str], root: Path | None = None) -> list[tuple[str, int]]:
     """(path, bytes) for each existing file larger than GOLDEN_LIMIT, in order."""
-    return []
+    root = root if root is not None else ROOT
+    out = []
+    for f in files:
+        p = root / f
+        try:
+            if p.is_file() and (n := p.stat().st_size) > GOLDEN_LIMIT:
+                out.append((f, n))
+        except OSError:
+            continue
+    return out
+
+
+def human_size(n: int) -> str:
+    """`1.65 MB` / `340 KB` (base 1024)."""
+    return f"{n / 1024 / 1024:.2f} MB" if n >= 1024 * 1024 else f"{round(n / 1024)} KB"
 
 
 def review_round(text: str | None = None) -> int:
@@ -3463,6 +3477,11 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
                      "in this task's tests")
     if swept and not missing_sweeps(text, alltests):
         info.append(f"Traceability: {', '.join(swept)} swept by [sweep]-tagged tests")
+    if task_level(text) == "small":  # #22: no multi-megabyte goldens on a small task
+        for f, n in oversized_test_files(task_test_files(cfg)):
+            fails.append(f"Golden size: {f} is {human_size(n)} ({n:,} bytes); a small task allows test files up to "
+                         f"{GOLDEN_LIMIT // 1024} KB. Generate the expected results from a small fixture set or from "
+                         "`light-harness baseline` instead.")
 
     # 6. over-fit: a rework regression test whose inputs all come from its issue's text
     warns += overfit_warnings(issue_rows(text), texts)
