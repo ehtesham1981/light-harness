@@ -15,6 +15,7 @@ Status: Draft
 **Outputs:** <files, records, responses, side effects>
 **Constraints:** <systems it may touch, data sensitivity, performance, deadline>
 **Expected lifespan:** <throwaway | reused | likely permanent>
+**Level:** <small | standard | critical> — <one-line reason>
 <!-- /harness:goal -->
 
 ## 2. Business Rules
@@ -28,6 +29,8 @@ A rule is an Example rule unless tagged. Tag a rule that holds for **every input
   - Unacceptable failure: allowed now but blocked before; blocking more is acceptable only if listed
   - Allowed changes: EX-3, EX-4
 ```
+
+An `[Invariant]` rule whose unacceptable failure is something skipped, reused, cached or not run also states `- Fail-safe: …` (on doubt or any error, do the full work). On a `small` task, tag a rule `[Invariant, critical]` or `[Preservation, critical]` to sweep it in full instead of a seeded sample of at most 200 cases.
 
 <!-- harness:rules -->
 - BR-1: <rule, stated precisely enough to test>
@@ -55,6 +58,8 @@ Each criterion must be observable and testable. Tests reference criteria by ID (
 
 ## 6. Open Questions
 
+Only questions whose answer changes scope, behaviour or risk. Record a default the human accepts as `<question> — <answer> (default accepted)`. A `small` task has at most 5.
+
 - <question> — <answer / owner>
 
 ## 7. Exploration
@@ -62,6 +67,8 @@ Each criterion must be observable and testable. Tests reference criteria by ID (
 
 ### 7.1 Findings
 <what exists today: code, data, systems, conventions, dependencies discovered>
+
+Assumptions: <decisions the explorer made instead of asking, for the human to see at approval>
 
 ### 7.2 Risks
 <!-- harness:risks -->

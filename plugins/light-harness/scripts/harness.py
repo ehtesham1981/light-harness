@@ -702,7 +702,11 @@ _BULLET = re.compile(r"^([ \t]*)(?:[-*+]|\d+[.)])\s+(.*)$")
 _EMPH = r"(?:\*\*|__|\*|_|`)?"
 _RULE_ID = re.compile(rf"{_EMPH}(BR-\d+){_EMPH}\s*(.*)$")
 _TAG = re.compile(rf"{_EMPH}([\[(])([^\])\n]*)[\])]{_EMPH}\s*")
-_FIELD = re.compile(r"(input space|oracle|unacceptable failure(?: direction)?|allowed changes?)\s*:\s*(.*)", re.I)
+_FIELD = re.compile(r"(input space|oracle|unacceptable failure(?: direction)?|allowed changes?|fail[- ]?safe)\s*:\s*(.*)",
+                    re.I)
+# The `critical` modifier on a tagged rule (#22): the kind and `critical`, comma-separated, either order.
+SPACE_KIND_WORDS = ("invariant", "preservation")
+_CRITICAL_TAG = re.compile(r"(?:critical\s*,\s*([a-z]+)|([a-z]+)\s*,\s*critical)")
 _HINT = re.compile(r"\b(every|for all|all inputs|any input|unchanged|keeps? (?:their|its|the same) "
                    r"(?:outcomes?|results?|output|behaviou?r)|existing (?:outcomes?|behaviou?r|results?)|"
                    r"regardless of|never (?:lets?|allows?))\b", re.I)
@@ -719,6 +723,9 @@ def _tag_kind(bracket: str, raw: str, before_sep: bool):
     word = raw.strip().strip("*_` ").lower()
     if word in RULE_KINDS:
         return RULE_KINDS[word]
+    m = _CRITICAL_TAG.fullmatch(word)  # `[Invariant, critical]` / `[critical, Preservation]` (#22)
+    if m and (m.group(1) or m.group(2)) in SPACE_KIND_WORDS:
+        return RULE_KINDS[m.group(1) or m.group(2)]
     if re.search(r"invariant|preserv", word) or (before_sep and bracket == "[" and re.fullmatch(r"[A-Za-z-]+", word)):
         return raw.strip()
     return None
@@ -759,7 +766,10 @@ def _parse_rules(text: str | None):
             br, kind, rest = head
             if br in specs:
                 probs.append(f"{br} is defined twice in §2; give each rule its own id")
-            cur, cur_ind = {"kind": kind, "text": rest, "fields": {}}, _indent(m.group(1))
+            after_id = _RULE_ID.match(m.group(2).strip()).group(2)
+            tag = _TAG.match(after_id) or _TAG.match(re.sub(r"^[:\-–—]\s*", "", after_id))
+            critical = bool(tag and kind in SPACE_KINDS and _CRITICAL_TAG.fullmatch(tag.group(2).strip().strip("*_` ").lower()))
+            cur, cur_ind = {"kind": kind, "text": rest, "fields": {}, "critical": critical}, _indent(m.group(1))
             specs[br] = cur
             if kind == "Example" and re.search(r"\bBR-\d+", line) and (
                     _KIND_WORD.search(line.split(":", 1)[0]) or _KIND_WRAPPED.search(line)):
@@ -771,7 +781,7 @@ def _parse_rules(text: str | None):
             # a field's value may be just ids ("Allowed changes: EX-3, EX-4"), unlike filled()'s content
             if re.sub(r"<[^>]*>", "", f.group(2)).strip(" \t-|*:`_()[],→>"):
                 key = f.group(1).lower()
-                key = next(k for k in RULE_FIELDS if key.startswith(k.split()[0]))
+                key = "fail-safe" if key.startswith("fail") else next(k for k in RULE_FIELDS if key.startswith(k.split()[0]))
                 cur["fields"][key] = f.group(2).strip()
             continue
         if re.search(r"\bBR-\d+", line) and (_KIND_WORD.search(line.split(":", 1)[0]) or _KIND_WRAPPED.search(line)):
@@ -2640,7 +2650,7 @@ def check_plan(text: str) -> list[str]:
     missing = [a for a in acs(text) if not re.search(rf"\b{a}\b", plan_refs)]
     if missing:
         p.append(f"ACs not covered by §8.3 steps / §8.4 test strategy: {', '.join(missing)}")
-    return p + sweep_plan_problems(text)
+    return p + sweep_plan_problems(text) + level_problems(text) + small_plan_problems(text) + failsafe_problems(text)
 
 
 # --- task levels, review rounds and the review tree (#22) ----------------------
@@ -2652,30 +2662,106 @@ FOLLOW_UP_ROUND = 3
 REVIEW_TREE = "review-tree.json"   # file in the `harness: review-requested` audit-trail commit
 
 
+_LEVEL_LINE = re.compile(r"^\s*(?:\*\*|__)?Level\s*:\s*(?:\*\*|__)?\s*(.*)$", re.I | re.M)
+
+
+def _level_value(text: str | None) -> str | None:
+    """The Level value as written in §1 (its first word), or None when there's no line or only the
+    template's <placeholder>."""
+    m = _LEVEL_LINE.search(block("goal", text))
+    if not m:
+        return None
+    v = re.sub(r"<[^>]*>", "", m.group(1)).strip()
+    v = re.split(r"\s+[—–-]\s+|\s+|[—–]", v, maxsplit=1)[0].strip("*_`.,;:")
+    return v or None
+
+
 def task_level(text: str | None = None) -> str:
     """'small' | 'standard' | 'critical' from §1's `**Level:**` line. No line, the placeholder or an
     unknown value -> 'standard'."""
-    return "standard"
+    v = (_level_value(text) or "").lower()
+    return v if v in LEVELS else "standard"
 
 
 def level_problems(text: str) -> list[str]:
     """[] unless the Level value is filled and not one of LEVELS."""
-    return []
+    v = _level_value(text)
+    if v is None or v.lower() in LEVELS:
+        return []
+    return [f"§1 Level is '{v}'; use small, standard or critical"]
+
+
+def _section6(text: str | None) -> str:
+    plan = block("plan", text)
+    m = re.search(r"^##\s*6\b[^\n]*\n(.*?)(?=^##\s*7\b|\Z)", plan, re.S | re.M)
+    return m.group(1) if m else ""
 
 
 def open_questions(text: str | None = None) -> list[str]:
     """Top-level filled bullets in §6, in order."""
-    return []
+    out = []
+    for line in _section6(text).splitlines():
+        m = _BULLET.match(line)
+        if m and not m.group(1) and filled(re.sub(r"[—–]", "", m.group(2))):  # `<question> — <answer>` is empty
+            out.append(m.group(2).strip())
+    return out
+
+
+_SEED = re.compile(r"\bseed\s*:[ \t]*[^\s<]", re.I)
+_SAMPLE = re.compile(r"\bsample\s*:[ \t]*([^\s<]*)", re.I)
+
+
+def _sample_issue(entry: str) -> str | None:
+    """What is wrong with a small task's sweep entry, or None."""
+    seed = _SEED.search(entry)
+    sm = _SAMPLE.search(entry)
+    raw = sm.group(1).rstrip(",;.") if sm else ""
+    if not seed and not raw:
+        return "it has no `seed:` and no `sample:`"
+    if not raw:
+        return "it has no `sample:`"
+    if not re.fullmatch(r"\d[\d,_]*", raw):
+        return f"its `sample:` isn't a number: {raw}"
+    if int(re.sub(r"[,_]", "", raw)) > SMALL_SAMPLE_CAP:
+        return f"it says sample: {raw}"
+    if not seed:
+        return "it has no `seed:`"
+    return None
 
 
 def small_plan_problems(text: str) -> list[str]:
     """The small-task caps on §6 questions and §8.4 sweep entries ([] unless the level is small)."""
-    return []
+    if task_level(text) != "small":
+        return []
+    p = []
+    n = len(open_questions(text))
+    if n > SMALL_QUESTION_CAP:
+        p.append(f"§6 has {n} open questions; a small task allows {SMALL_QUESTION_CAP}. Decide the rest and list "
+                 "them under Assumptions in §7.1.")
+    for br, s in rule_specs(text).items():
+        if s["kind"] not in SPACE_KINDS or s.get("critical"):
+            continue
+        for entry in sweep_entries(text, br):
+            issue = _sample_issue(entry)
+            if issue:
+                p.append(f"{br}: on a small task its §8.4 [sweep] entry needs a fixed `seed:` and a `sample:` of at "
+                         f"most {SMALL_SAMPLE_CAP} cases ({issue}); tag the rule `[Invariant, critical]` or "
+                         "`[Preservation, critical]` to sweep it in full")
+                break
+    return p
+
+
+_SKIP_TYPE = re.compile(r"skip|reus|cach|\bnot\s+(?:re-?)?run|\bisn'?t\s+(?:re-?)?run|\bnever\s+(?:re-?)?runs?\b|"
+                        r"bypass|omit|\bstale\b", re.I)
 
 
 def failsafe_problems(text: str) -> list[str]:
     """[Invariant] rules whose Unacceptable failure is a skip, reuse, cache or not-run, without `Fail-safe:`."""
-    return []
+    return [f"{br} [Invariant]: its Unacceptable failure is something skipped, reused, cached or not run, so it "
+            "needs a `Fail-safe:` sub-bullet (on doubt or any error, do the full work)"
+            for br, s in rule_specs(text).items()
+            if s["kind"] == "Invariant" and _SKIP_TYPE.search(s["fields"].get("unacceptable failure", ""))
+            and "fail-safe" not in s["fields"]]
 
 
 def oversized_test_files(files: list[str], root: Path | None = None) -> list[tuple[str, int]]:
@@ -3895,7 +3981,7 @@ def cmd_status(args):
         cache = reuse_report(load_config())
     except Exception as e:  # status must never fail on this line
         cache = f"unknown ({e})"
-    print(f"Status:    {st}\nPlan hash: {plan_hash(text)}\nApproval:  {'✓ ' if ok else '✗ '}{msg}\n"
+    print(f"Status:    {st}\nLevel:     {task_level(text)}\nPlan hash: {plan_hash(text)}\nApproval:  {'✓ ' if ok else '✗ '}{msg}\n"
           f"Red gate:  {'✓ ' if rg_ok else '✗ '}{rg_msg}\nVerify:    {cache}\n"
           f"ACs:       {', '.join(acs(text)) or 'none'}\n"
           + (f"Sweeps:    {', '.join(swept)} (each needs an independent sweep; up to "
@@ -3957,7 +4043,7 @@ def cmd_approve(args):
     if probs:
         die("plan is incomplete:\n  - " + "\n  - ".join(probs))
     h = plan_hash(text)
-    print(f"Plan hash {h}\nScope: {', '.join(scope_globs(text))}\n"
+    print(f"Plan hash {h}\nLevel: {task_level(text)}\nScope: {', '.join(scope_globs(text))}\n"
           f"Steps: {len(list_items('steps', text))}  Risks: {len(table_rows('risks', text))}  "
           f"ACs: {', '.join(acs(text))}\n")
     mach = approved_machinery(text)
