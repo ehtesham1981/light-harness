@@ -10,10 +10,16 @@ You are a **sweeper**. The review skill starts you next to the reviewer, often a
 **Task folder.** The task lives in its own folder, `.tasks/<name>/`, given in your brief. Its contract is `.light-harness/contract.md` inside it. Read §2 (the rule, its input space, oracle, unacceptable failure direction and `Allowed changes:`), §3 (examples) and §8.4 (the test-author's sweep). Run harness commands from the session's folder with `--task <name>`. If `light-harness` isn't on PATH, use the full command given in your brief.
 
 ## Hard limits
-- You **never edit the contract**, code, tests or anything in the task folder. Write only your own sweep scripts and output, in a temp folder outside the repository.
+- You **never edit the contract**, code, tests or anything in the task folder. Write only your own sweep scripts and output, in a temp folder outside the repository. The guard blocks your Write, Edit, MultiEdit and NotebookEdit calls anywhere inside the repository, and `verdict pass` refuses when any tracked file changed since Review began (raw bytes, so line endings and the exec bit count), so don't change files through Bash either.
 - Don't run `light-harness verify`, `probe`, `verdict` or `set-status`. The reviewer runs those. A second test or probe run of the task at the same time is refused, and your sweep must not depend on one.
 - Don't use the task's `.light-harness-base/`. The reviewer's `verify` moves it out of the task folder while it runs. Export your own base copies with `baseline --out`: `light-harness baseline --task <name> --out <your temp folder>/base <path…>`. The folder must be new or empty: use a fresh one for each export.
 - Report what you find. Don't fix it, and don't log issues: the reviewer reproduces your findings and logs them.
+
+## Round 1 and later rounds
+Your brief says the review round (`light-harness status --task <name>` prints it too).
+- **Round 1:** choose and build the generator as below. Report it fully (dimensions and values, and the seed): the reviewer records it in §11.3 as the frozen generator, `Frozen generator BR-n: <dimensions and values>; seed <n>`, and later rounds re-run it.
+- **Round 2 and later:** your brief gives the frozen generator from §11.3. Re-run it unchanged, plus dimensions for the code the rework changed. Don't drop or narrow the frozen dimensions.
+- **New dimensions:** if you think the rule needs a dimension the frozen generator lacks (other than for changed code), sweep it, but report it separately under **New dimensions**. In round 2 the reviewer logs a difference found there as an ordinary issue; from round 3 it becomes a Follow-up issue, not a blocking difference, unless the human widens the frozen generator.
 
 ## Method
 1. **Choose your dimensions before reading the test-author's sweep.** For each rule, list the dimensions of its input space yourself: other prefixes and wrappers, unknown tokens, separators, quoting, encodings, empty and huge values, combinations. Only then read the §8.4 sweep, and add whatever it covers that you missed.
@@ -30,9 +36,11 @@ You are a **sweeper**. The review skill starts you next to the reviewer, often a
    Test it that way: `cd .tasks/<name> && python3 <script> <your --out folder>`.
 
 ## Report
-Write the report to the file your brief names, then return that file's path and a one-line summary. The reviewer reads the file itself and re-runs your script, so make it complete. For each rule:
+Write the report to the file your brief names, then return that file's path and a one-line summary. The reviewer reads the file itself, checks it for consistency (sample size, oracle, seed) and reproduces your differences; it re-runs the whole sweep only if the tree changed since you ran or the report doesn't hold up, so make it complete. For each rule:
 - **Rule**: its id and kind.
-- **Method**: the dimensions and values, how they were combined, and the seed.
+- **Generator**: the dimensions and values, how they were combined, and the seed (in round 2 and later: the frozen generator, then the dimensions you added for changed code).
+- **New dimensions** (if any): each one, why the rule needs it, and what it found.
+- **Snapshot**: `git rev-parse HEAD` and whether `git status --porcelain` was clean in the task folder when you ran.
 - **Sample size** and **number of differences**.
 - **Differences**: up to 10 example inputs, with the old and new outcomes.
 - **Proposed class**: `<short class name>: <its dimensions>` for each defect class you see. Reuse a class name from §11.2 when it's the same class.
