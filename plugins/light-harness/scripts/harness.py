@@ -2818,19 +2818,73 @@ def gh_issue_command(slug: str, round_: int, row: dict) -> str:
     return f"gh issue create --title {shlex.quote(title)} --body {shlex.quote(body)}"
 
 
+def _flat_raw_tree(entries: list, prefix: str = "") -> dict:
+    """raw_tree() as {on-disk path: [raw blob id, exec bit]}; an embedded repo, link or uninitialised
+    submodule is one entry holding a hash of everything under it. Test-tool cache folders are left out."""
+    out = {}
+    for e in entries:
+        if not isinstance(e, list) or not e or not isinstance(e[0], str):
+            # raw_tree's "unreadable" marker: no record can vouch for this tree (verdict uses the git tree)
+            raise ValueError(f"the worktree can't be read as it is on disk ({e!r})")
+        if len(e) == 4 and isinstance(e[2], str) and not isinstance(e[3], list):
+            path, val = prefix + e[1], [e[2], e[3]]
+        else:
+            path = prefix + e[0]
+            val = [hashlib.sha256(json.dumps(e[1:], sort_keys=True, default=str).encode(UTF8)).hexdigest(), None]
+        if any(part in CACHE_DIRS for part in path.split("/")):
+            continue
+        out[path] = val
+    return out
+
+
 def review_tree_record() -> str:
     """JSON {"files": {path: [raw blob id, exec bit]}} of the worktree, for the review-requested record."""
-    return "{}"
+    return json.dumps({"files": _flat_raw_tree(raw_tree(ROOT))}, sort_keys=True)
 
 
 def review_tree_changes() -> tuple[list[str], str]:
-    """(sorted changed paths since Review began, how compared: 'raw' | 'git tree' | 'error')."""
-    return [], "raw"
+    """(sorted changed paths since Review began, how compared: 'raw' | 'git tree' | 'error').
+    The raw record catches line endings, the exec bit and case-only renames, which git's own tree hides.
+    A Review entered without a readable record (an older harness, a failed write) is compared by git tree.
+    Any other error is reported as a change, so a pass is refused rather than let through."""
+    try:
+        row = latest("harness: review-requested")
+        if not row:
+            return ["<tree could not be read: no record of entering Review>"], "error"
+        try:
+            old = json.loads(state_file(row[1], REVIEW_TREE) or "null")["files"]
+            if not isinstance(old, dict):
+                raise ValueError("not a file map")
+        except (ValueError, TypeError, KeyError):
+            then = git("rev-parse", f"{snap_of(row[1])}^{{tree}}").strip()
+            now_tree = worktree_tree()
+            names = git("diff-tree", "-r", "--name-only", "--no-renames", then, now_tree).splitlines()
+            return sorted({n for n in names if n and not any(p in CACHE_DIRS for p in n.split("/"))}), "git tree"
+        new = _flat_raw_tree(raw_tree(ROOT))
+        return sorted(k for k in set(old) | set(new) if old.get(k) != new.get(k)), "raw"
+    except Exception as e:  # noqa: BLE001 (fail-safe: an error refuses the pass)
+        return [f"<tree could not be read: {e}>"], "error"
 
 
 def task_levels(slugs) -> dict:
-    """{slug: {"level": str, "questions": int | None}} for `metrics`."""
-    return {}
+    """{slug: {"level": str, "questions": int | None}} for `metrics`, from the live contract of a task in
+    progress, else the newest contract in its audit trail. A contract that can't be read counts as
+    standard with questions None (shown as `-`)."""
+    try:
+        live = {s: p / LIVE / "contract.md" for s, p in tasks_in_progress()}
+    except Exception:  # noqa: BLE001
+        live = {}
+    out = {}
+    for slug in slugs:
+        try:
+            p = live.get(slug)
+            text = p.read_text(encoding=UTF8) if p and p.is_file() else state_file(REF_TASKS + slug, "contract.md")
+            if not text.strip():
+                raise ValueError("no contract")
+            out[slug] = {"level": task_level(text), "questions": len(open_questions(text))}
+        except Exception:  # noqa: BLE001
+            out[slug] = {"level": "standard", "questions": None}
+    return out
 
 
 def approval_state(text: str | None = None):
@@ -4065,7 +4119,13 @@ def cmd_set_status(args):
     if target == "Review":
         # the issues table as the implementer hands it back (issues set to Fixed), so a reviewer's
         # reopening of a Fixed issue is visible to `metrics` (same class reopened)
-        record("harness: review-requested")
+        # and the worktree as it is on disk, so `verdict pass` can tell if the review changed the work (#22);
+        # if it can't be read, any older record is dropped and verdict falls back to the git tree
+        try:
+            tree_rec = review_tree_record()
+        except Exception:  # noqa: BLE001
+            tree_rec = None
+        record("harness: review-requested", {REVIEW_TREE: tree_rec})
     print(f"✓ Status: {cur} → {target}")
 
 
@@ -4253,6 +4313,14 @@ def cmd_verdict(args):
             problems.append("ACs not ticked in §11.1: " + ", ".join(unchecked))
         if problems:
             die("PASS refused:\n  - " + "\n  - ".join(problems))
+        # #22: a reviewer or sweeper must not change the work (a Bash write can get past the guard)
+        changed, how = review_tree_changes()
+        if changed:
+            more = f" and {len(changed) - 20} more" if len(changed) > 20 else ""
+            die(f"PASS refused: tracked files changed since Review began: {', '.join(changed[:20])}{more}. A reviewer "
+                "or sweeper must not change the work: restore them, or record FAIL so the implementer handles them "
+                "in Rework." + (" (compared by git tree: line endings and the exec bit were not checked)"
+                                if how == "git tree" else ""))
         # The final gate reuses the stored pass only if nothing in its key changed and the pass is anchored
         # in the audit trail (so a cache file written by other means runs fresh); `--fresh` always runs
         if not verify(fresh=args.fresh, require_anchor=True):
@@ -4271,6 +4339,10 @@ def cmd_verdict(args):
             + (f"; follow-ups: {', '.join(fus)}" if fus else "")
             + (f"  \nSuite and probes: {verdict_source(LAST_VERIFY)}" if args.result == "pass" else "")
             + f"  \nReview round: {round_}")
+    if args.result == "fail":
+        changed, _ = review_tree_changes()
+        if changed:
+            body += f"  \nChanged since Review began: {', '.join(changed)}"
     follow = ""
     if fus and args.result == "pass":
         slug = task_slug()
@@ -4326,7 +4398,7 @@ def cmd_metrics(args):
     if slug and slug not in trails:
         die(f"no task {slug!r} (see `light-harness tasks`)")
     data = telemetry.kpis(trails, finished, telemetry.read_events(common),
-                          issue_rounds={s: issue_rounds(s) for s in trails})
+                          issue_rounds={s: issue_rounds(s) for s in trails}, levels=task_levels(trails))
     if args.json:
         print(json.dumps(data["tasks"][slug] if slug else data, indent=2, default=str))
     else:
