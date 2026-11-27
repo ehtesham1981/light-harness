@@ -125,7 +125,7 @@ def test_ac1_ex1_unchanged_review_verdict_reuses(lab, tmp_path):
     assert lines[0].startswith("**Verdict: PASS** by reviewer — "), block
     assert lines[1] == "Issues: 3 logged, 0 unresolved", block
     assert source_lines(block) == [f"reused verify {e['label']} (key {k[:12]})"], block
-    assert len(lines) == 3, block
+    assert len(lines) == 4 and lines[3] == "Review round: 1", block
     assert [(s["gate"], s.get("cache"), s["duration_s"], s["result"]) for s in r["suites"]] == \
         [("review", "hit", 0, "pass")]
     cmd = lab.command_events("verdict")[-1]
