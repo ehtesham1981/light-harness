@@ -9,7 +9,8 @@ Allowed differences, and only these: the per-run TEMP/TMP/TMPDIR in the suite's 
 load fields of suite-run records (BR-12) and the leftover-files warning line (BR-10). The allowed changes
 themselves are checked by the example tests of AC-5, AC-6 and AC-8. Issue #39, merged later, also changed a
 fresh `verdict pass` (its `Suite and probes: fresh run` line and its suite record's `miss`); the gate sweep
-undoes exactly those two before comparing (tests/test_verdict_reuse.py checks them).
+undoes exactly those two before comparing (tests/test_verdict_reuse.py checks them). Issue #22 added the verdict
+block's last line `Review round: N` (tests/test_review_rounds.py checks it); the gate sweep strips that line too.
 """
 from __future__ import annotations
 
@@ -47,8 +48,11 @@ def _first_diff(a: dict, b: dict) -> str:
 def _without_issue39_changes(rec: dict) -> dict:
     """Undo the two changes issue #39 made to a fresh `verdict pass`, which postdate this golden file:
     the verdict block's `Suite and probes: fresh run` line, and the review-gate suite record's cache field,
-    now `miss` where the base harness, which never reused a run for the verdict, wrote `bypass`."""
+    now `miss` where the base harness, which never reused a run for the verdict, wrote `bypass`. Also undoes
+    issue #22's `Review round: N` line at the end of the verdict block."""
     blocks = dict(rec["blocks"])
+    # Issue #22's `Review round: N` line comes last: strip it first, with the line break before it.
+    blocks["verdict"] = re.sub(r" *\nReview round: \d+$", "", blocks["verdict"])
     # The line is appended as a Markdown line break: two spaces end the line before it.
     blocks["verdict"] = re.sub(r" *\nSuite and probes: fresh run$", "", blocks["verdict"])
     suite = [dict(e, cache="bypass") if e.get("gate") == "review" and e.get("cache") == "miss" else e

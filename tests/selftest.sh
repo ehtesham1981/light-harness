@@ -200,7 +200,7 @@ ok  $H verify $X
 ok  $H set-status Review $X
 edit "$C" "|----|----------|--------|------|-------|-------------|------------------|
 " "|----|----------|--------|------|-------|-------------|------------------|
-| RV-1 | Medium | Open | src | missing mitigation: R-1 | R-1 mitigation missing | R-1 |
+| RV-1 | Medium | Open | src | missing mitigation: R-1 | R-1 mitigation missing; Direction: wrong result | R-1 |
 " "- [ ] AC-1" "- [x] AC-1
 - [x] AC-2"
 nok $H verdict pass $X                           # open Medium blocks
@@ -560,7 +560,7 @@ ok  $H set-status Review --task epsilon
 check '[ "$(hook "$N" "$(file_json Edit "$N" "$T/epsilon/.claude/agents/helper.md")")" = 2 ]' "guard allowed an agent edit during Review"
 edit "$K" "|----|----------|--------|------|-------|-------------|------------------|
 " "|----|----------|--------|------|-------|-------------|------------------|
-| RV-1 | Medium | Open | src | - | needs a fix | R-1 |
+| RV-1 | Medium | Open | src | - | needs a fix; Direction: wrong result | R-1 |
 "
 ok  $H verdict fail --task epsilon
 check '[ "$(hook "$N" "$(file_json Edit "$N" "$T/epsilon/.claude/agents/helper.md")")" = 0 ]' "guard blocked a listed agent edit in Rework"
@@ -611,7 +611,7 @@ assert H.class_name("") == "" and H.class_name("-") == ""
 issues = """<!-- harness:issues -->
 | ID | Severity | Status | Area | Class | Description | Ref |
 |----|----------|--------|------|-------|-------------|-----|
-| RV-1 | High | Open | guard | Blocked before, allowed now: prefixes × cp | `command cp L /tmp/b` and `exec cp L /tmp/b` | BR-2 |
+| RV-1 | High | Open | guard | Blocked before, allowed now: prefixes × cp | `command cp L /tmp/b` and `exec cp L /tmp/b`; Direction: wrong result | BR-2 |
 <!-- /harness:issues -->"""
 rows = H.issue_rows(issues)
 assert rows[0]["id"] == "RV-1" and rows[0]["class"].startswith("Blocked before") and rows[0]["status"] == "Open", rows
@@ -924,7 +924,7 @@ EOF
 SEP="|----|----------|--------|------|-------|-------------|------------------|"
 edit "$K" "$SEP
 " "$SEP
-| RV-1 | High | Open | src/guard.py | Blocked before, allowed now: prefixes × cp from the log | \`command cp logs/app.log /tmp/b\` is allowed; the base blocked it | BR-2 |
+| RV-1 | High | Open | src/guard.py | Blocked before, allowed now: prefixes × cp from the log | \`command cp logs/app.log /tmp/b\` is allowed; the base blocked it; Direction: wrong result | BR-2 |
 "
 nok $H probe add "$W/probe_rv1.py" --issue RV-9 $X       # no such issue
 nok $H probe add "$W/nosuch.py" --issue RV-1 $X
@@ -985,7 +985,7 @@ edit "$K" "| RV-1 | High | Open" "| RV-1 | High | Fixed"
 ok  $H set-status Review $X
 edit "$K" "| RV-1 | High | Fixed" "| RV-1 | High | Resolved" "$SEP
 " "$SEP
-| RV-2 | Medium | Open | src/guard.py | blocked before, allowed now: quoting | a quoted log path | BR-2 |
+| RV-2 | Medium | Open | src/guard.py | blocked before, allowed now: quoting | a quoted log path; Direction: wrong result | BR-2 |
 "
 ok  $H verdict fail $X
 ok  $H set-status Build $X
@@ -1023,7 +1023,7 @@ check '! grep -q "Re-run \`light-harness probe run" "$AG/reviewer.md" && ! grep 
 check 'grep -q "light-harness:sweeper" "$SK/task-review/SKILL.md" && grep -q "parallel" "$SK/task-review/SKILL.md" && grep -q "SendMessage" "$SK/task-review/SKILL.md"' "task-review doesn't fan out to sweepers"
 check 'grep -qi "review-requested" "$AG/reviewer.md" && grep -qi "round 2" "$AG/reviewer.md"' "reviewer lacks the delta re-review"
 check 'grep -q "60 s" "$AG/sweeper.md" && grep -q "30 s" "$AG/reviewer.md" && grep -q "mkdtemp" "$AG/reviewer.md" && grep -q "mkdtemp" "$AG/sweeper.md"' "sweep/probe budgets or the temp-file rule missing"
-check 'grep -q "last \`verdict\` event" "$AG/reviewer.md" && grep -q "last \`verdict\` event" "$SK/task-review/SKILL.md" && grep -q "Base files" "$AG/sweeper.md" && grep -qi "re-run every sweep" "$AG/reviewer.md"' "re-review anchor, base files or the reviewer's re-run of sweeps missing"
+check 'grep -q "last \`verdict\` event" "$AG/reviewer.md" && grep -q "last \`verdict\` event" "$SK/task-review/SKILL.md" && grep -q "Base files" "$AG/sweeper.md" && grep -qi "small fresh sample" "$AG/reviewer.md"' "re-review anchor, base files or the reviewer's check of sweep reports missing"
 check 'grep -q "verify --fresh" "$PLUGIN/README.md" && grep -q "baseline --out" "$PLUGIN/README.md" && grep -q "light-harness:sweeper" "$PLUGIN/README.md"' "README doesn't document 1.8.0"
 
 Q="$W/speed"; newrepo "$Q"; cd "$Q"; T="$Q/.tasks"
