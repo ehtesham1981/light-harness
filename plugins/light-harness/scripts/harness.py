@@ -3285,7 +3285,7 @@ def anchored_hit():
         if not rg_ok:
             return None
         appr = latest("harness: plan-approved")
-        entry = load_reuse(reuse_key(load_config(), probes(), rg_state, appr[1] if appr else ""))
+        _, entry = verify_reuse_decision(reuse_key(load_config(), probes(), rg_state, appr[1] if appr else ""), False)
         return entry if entry and reuse_anchored(entry) else None
     except (Exception, SystemExit):  # noqa: BLE001 - no reusable pass
         return None
@@ -3396,6 +3396,7 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
             try:
                 with suite_timer(gate, cache, key) as run:
                     rc, out, results = run_tests(cfg)
+                    probe_runs = run_probes(saved)
                     run["rc"] = rc
                 if sweeps:  # their own pass, after the regression suite
                     src, sout, sresults = run_sweeps(cfg, gate, sweeps, cache, key)
@@ -3404,7 +3405,6 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
                         fails.append(f"Green gate: sweeps failed (exit {src})\n```\n{tail(sout)}\n```")
                     results = {**results, **sresults}
                     LAST_RESULTS.update(sresults)
-                probe_runs = run_probes(saved)
             except SuiteTimeout:
                 drop_reuse()  # a timed-out run is a failing real run
                 raise
@@ -4069,8 +4069,8 @@ def cmd_status(args):
           + (f"Config:    {amended[2].removeprefix('harness: ')}\n" if amended else "")
           + f"Verify:    {cache}\n"
           f"ACs:       {', '.join(acs(text)) or 'none'}\n"
-          + (f"Sweeps:    {', '.join(swept)} (each needs an independent sweep; up to "
-             f"{parallel_limit(load_config())} sweepers at once)\n" if swept else "")
+          + (f"Sweeps:    {', '.join(swept)} (each needs an independent sweep; sweepers run one at a time, "
+             "through `light-harness sweep-run`)\n" if swept else "")
           + f"Contract:  {CONTRACT}\nNext:      {nxt}")
 
 
@@ -4625,9 +4625,12 @@ def cmd_verdict(args):
         # tree, or is refused, so nothing heavy runs after the review. `--fresh` is the explicit opt-in to
         # running the suite here.
         if not args.fresh and anchored_hit() is None:
+            why = reuse_report(load_config())
+            if why.startswith("cached"):
+                why = "the stored pass isn't anchored in the audit trail"
             die("PASS refused: there is no passing `light-harness verify` on exactly this tree and configuration "
-                f"({reuse_report(load_config())}), so the review didn't see what would be passed. Nothing was "
-                "run. Re-run `light-harness verify`, have the reviewer review again, then record the verdict "
+                f"({why}), so the review didn't see what would be passed. Nothing was run. Re-run "
+                "`light-harness verify`, have the reviewer review again, then record the verdict "
                 "(`verdict pass --fresh` runs the suite here instead).")
         # The final gate reuses the stored pass only if nothing in its key changed and the pass is anchored
         # in the audit trail (so a cache file written by other means runs fresh); `--fresh` always runs
@@ -4836,7 +4839,7 @@ def main():
                                         f"{BASE_DIR}/ in the task folder, to run old and new side by side")
     s.add_argument("paths", nargs="+", metavar="PATH", help="files, folders or globs, relative to the task folder")
     s.add_argument("--out", metavar="DIR", help="write the copies to DIR instead, outside the task folder, the "
-                                                "main checkout and .git (one per parallel sweeper)")
+                                                "main checkout and .git (one per sweeper)")
     s.set_defaults(f=cmd_baseline)
     s = sub.add_parser("probe", help="saved probes: add (a sweep that found a defect), list, run, promote (to a "
                                      "tracked regression test); drop and waive are HUMAN ONLY")
