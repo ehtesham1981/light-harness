@@ -787,7 +787,7 @@ edit "$K" "  - Unacceptable failure: allowed now but blocked before is never" " 
   - Unacceptable failure: allowed now but blocked before is never"
 check '! $H check plan $X > "$W/cp.out" 2>&1 && grep -q "BR-2.*\[sweep\]" "$W/cp.out"' "a Preservation BR without a §8.4 sweep passed the plan gate"
 edit "$K" "- AC-2 → tests/test_guard.py: the BR-2 sweep" "- AC-2 → tests/test_guard.py: the BR-2 sweep
-  - BR-2 [sweep] test_ac2_br2_sweep: every generated command against a golden file
+  - BR-2 [sweep] [in-suite] test_ac2_br2_sweep: every generated command against a golden file
     - generator: full cross product of 7 prefixes (4 the rule doesn't know) × 7 bodies × 4 separators"
 check '! $H check plan $X > "$W/cp.out" 2>&1 && grep -q "BR-2.*oracle" "$W/cp.out"' "a sweep entry without an oracle passed the plan gate"
 edit "$K" "    - generator: full" "    - oracle: tests/golden_guard.json, generated from the base-commit copy
@@ -991,7 +991,7 @@ def blocked(cmd):
         return False
     return _coarse(cmd)
 EOF
-printf 'from src.guard import blocked\ndef test_rv1_command_prefix():\n    """RV-1: a command prefix no longer lets cp through"""\n    assert blocked("command cp logs/app.log /tmp/b")\n' > "$D/tests/test_rv1.py"
+printf 'from src.guard import blocked\ndef test_rv1_command_prefix():\n    """RV-1 (probe RV-1.1): a command prefix no longer lets cp through"""\n    assert blocked("command cp logs/app.log /tmp/b")\n' > "$D/tests/test_rv1.py"
 check '$H probe run $X >/dev/null 2>&1' "probe run fails after the class fix"
 check '$H verify $X > "$W/v.out" 2>&1 && grep -q "✓.*probe" "$W/v.out" && grep -q "⚠ Over-fit.*tests/test_rv1.py.*RV-1" "$W/v.out"' "verify after the fix: probe not passing, or the over-fit warning missing"
 (cd "$D" && git add -A && git commit -qm "rework: keep the coarse rule for anything not exempt")

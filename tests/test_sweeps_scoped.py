@@ -181,9 +181,9 @@ def test_rule1_redgate_refuses_without_the_sweep(base, tmp_path):
     assert S.sweep_runs(toy) == 0
 
 
-def test_rule1_redgate_accepts_sweep_only_task(base, tmp_path):
-    """Rule 1 (red gate): a task whose only new tests are sweep files is accepted; AC-1 is referenced only in
-    the sweep file (the "no test files were added or changed" refusal only when both are empty)."""
+def test_rule1_redgate_refuses_sweep_only_task(base, tmp_path):
+    """Rule 1 (red gate): a task whose only new tests are sweep files is refused (review round 1, RV-37.2):
+    ACs are traced to tracked tests, so "no test files were added or changed" even with AC-1 in the sweep."""
     toy = S.clone(base, "plan", tmp_path / "t")
     toy.ok("set-status", "Build")
     toy.code(T.STUB)
@@ -191,8 +191,9 @@ def test_rule1_redgate_accepts_sweep_only_task(base, tmp_path):
     toy.git("commit", "-qm", "stub")
     S.write_sweep(toy, text=S.sweep_text(" (AC-1)"))
     rc, out = toy.h("redgate")
-    assert rc == 0, f"red gate refused a sweep-only task (exit {rc}):\n{out}"
-    assert S.sweep_runs(toy) >= 1
+    assert rc == 1, f"red gate accepted a sweep-only task (exit {rc}):\n{out}"
+    assert "no test files were added or changed" in out, out
+    assert S.sweep_runs(toy) == 0, "the red gate ran a sweep it then refused"
 
 
 # --- verify ----------------------------------------------------------------------------------------
