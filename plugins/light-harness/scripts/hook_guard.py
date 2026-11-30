@@ -137,6 +137,9 @@ BLOCK_BASH = [  # (pattern, why, only if this also matches, rule id for telemetr
      r"|\bprobe\b[^\n;&|]*?(?:^|\s)['\"\\]*d[\\'\"]*r[\\'\"]*o[\\'\"]*p['\"]*(?=\s|$)",
      "approve, unlock-tests, forget, uninstall, telemetry opt-in/opt-out and probe drop are human-only. Ask the "
      "human to run it in their own terminal.", r"light-harness|harness\.py", "human-only"),
+    (r"\bprobe\b[^\n;&|]*?(?:^|\s)['\"\\]*w[\\'\"]*a[\\'\"]*i[\\'\"]*v[\\'\"]*e['\"]*(?=\s|$)",
+     "probe waive is human-only: it decides that a saved probe isn't kept as a regression test. Ask the human "
+     "to run it in their own terminal.", r"light-harness|harness\.py", "human-only"),
     (r"\bamend-config\b",
      "amend-config is human-only: it records a config change to the approved plan. Ask the human to edit the "
      "config and run it in their own terminal.", r"light-harness|harness\.py", "human-only"),
@@ -164,7 +167,7 @@ BLOCK_BASH = [  # (pattern, why, only if this also matches, rule id for telemetr
 ]
 ASK_BASH = r"(^|[\s;&|('\"])(curl|wget|ssh|scp|psql|mysql)(\s|$|['\"])|" + GIT + r"push\b"
 LH_SAFE = (r"(status|check|set-status|redgate|verify|verdict|start-task|finish-task|tasks|show|log|metrics|"
-           r"telemetry\s+status|baseline|probe\s+(?:add|list|run)|version)\b.*")
+           r"telemetry\s+status|baseline|probe\s+(?:add|list|run|promote)|version)\b.*")
 SAFE_SEGMENT = [
     r"(\S*[/\\])?light-harness\s+" + LH_SAFE,
     r"sh\s+(\"[^\"]*light-harness\"|'[^']*light-harness')\s+" + LH_SAFE,

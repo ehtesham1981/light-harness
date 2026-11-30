@@ -2569,6 +2569,47 @@ def cmd_probe(args):
             print(f"{'✗' if rc else '✓'} {p['id']} ({p['issue']}): exit {rc}" + (f"\n{tail(out, 15)}" if rc else ""))
         TEL.update(probes=len(ps), failing=bad)
         sys.exit(1 if bad else 0)
+    if args.action == "promote":
+        st = get_status(text)
+        if st not in ("Build", "Review", "Rework"):
+            die(f"status is {st}; probes are promoted in Build, Review or Rework")
+        ps = probes()
+        hit = next((p for p in ps if p["id"].lower() == (args.target or "").lower()), None)
+        if not hit:
+            die(f"no saved probe {args.target!r} (see `light-harness probe list`)")
+        if not args.test:
+            die("name the regression test that keeps the probe's defect class: --test <path>")
+        rel = Path(args.test)
+        rel = (rel.resolve().relative_to(ROOT.resolve()) if rel.is_absolute() and is_within(rel, ROOT) else rel)
+        rel = rel.as_posix()
+        if not (ROOT / rel).is_file():
+            die(f"test file not found: {rel}")
+        if rel not in git("ls-files", "-z", "--", rel, check=False).split("\0"):
+            die(f"{rel} isn't tracked; commit the promoted test as a step-N commit first")
+        body = (ROOT / rel).read_text(encoding=UTF8, errors="ignore")
+        if not probe_referenced(hit, body):
+            die(f"{rel} doesn't mention {hit['id']} or {hit['issue']}; name the probe or its issue in the test")
+        hit["promoted"] = {"test": rel, "when": now()}
+        record(f"harness: probe-promoted {hit['id']} to {rel}", {PROBES: json.dumps(ps, indent=2) + "\n"})
+        TEL.update(issue=hit["issue"])
+        print(f"✓ Probe {hit['id']} promoted to the regression test {rel}. `verify` still runs the probe while "
+              "the task is open.")
+        return
+    if args.action == "waive":
+        require_human("probe waive")
+        if not args.reason:
+            die("probe waive needs --reason \"...\" (why this probe isn't kept as a regression test)")
+        ps = probes()
+        hit = next((p for p in ps if p["id"].lower() == (args.target or "").lower()), None)
+        if not hit:
+            die(f"no saved probe {args.target!r} (see `light-harness probe list`)")
+        hit["waived"] = {"reason": args.reason, "by": args.name or "", "when": now()}
+        record(f"harness: probe-waived {hit['id']}" + (f" by {args.name}" if args.name else "") + f": {args.reason}",
+               {PROBES: json.dumps(ps, indent=2) + "\n"})
+        TEL.update(reason_given=args.reason[:200])
+        print(f"✓ Probe {hit['id']} waived: it isn't kept as a regression test. `verify` still runs it while the "
+              "task is open.")
+        return
     if args.action == "drop":
         require_human("probe drop")
         if not (args.name and args.reason):
@@ -2623,6 +2664,21 @@ def cmd_probe(args):
           f"from now on and fails while it fails.\n  Now: {'fails' if rc else 'passes'} (exit {rc})\n{tail(out, 10)}"
           + ("" if entry["baseline"] else f"\n  Note: no base-commit copies were in {BASE_DIR}/ when it was saved, so "
              "verify restores none for it. If it reads them, run `light-harness baseline` first and save it again."))
+
+
+def probe_referenced(entry: dict, text: str) -> bool:
+    """The text names the probe's id (RV-1.1) or its issue (RV-1) as a whole id (not RV-12 or XRV-1)."""
+    ids = "|".join(re.escape(x) for x in (entry.get("id", ""), entry.get("issue", "")) if x)
+    return bool(ids) and re.search(rf"(?<![A-Za-z0-9])(?:{ids})(?![0-9])", text) is not None
+
+
+def unkept_probes(entries: list[dict]) -> list[str]:
+    """Ids of saved probes that are neither promoted to a regression test nor waived by a human."""
+    return [p.get("id", "?") for p in entries if isinstance(p, dict) and not p.get("promoted") and not p.get("waived")]
+
+
+KEEP_HINT = ("promote each to a tracked regression test with `light-harness probe promote <id> --test <path>` "
+             "(a step-N commit, before review), or ask the human to run `light-harness probe waive <id> --reason ...`")
 
 
 # Review issues and their defect class
@@ -3079,7 +3135,9 @@ def reuse_parts(cfg: dict, saved: list[dict], rg_state: str, appr_state: str) ->
     values = {
         "tree": [worktree_tree(), raw_tree(ROOT), ignored_names(cfg)],
         "tests": rg_state,
-        "probes": [[p, state_file(state_ref(), p.get("file", ""))] for p in saved],
+        # promoting or waiving a probe doesn't change what it checks, so it doesn't change the key
+        "probes": [[{k: v for k, v in p.items() if k not in ("promoted", "waived")},
+                    state_file(state_ref(), p.get("file", ""))] for p in saved],
         "config": CONFIG.read_text(encoding=UTF8) if CONFIG.exists() else "",
         "version": [__version__, scripts_hash()],
         "approval": appr_state,
@@ -3273,13 +3331,20 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
         for f in differ:
             if raw.get(f) != rg_blobs[f]:
                 fails.append(f"Anti-gaming: red-gate test/protected file modified: {f}")
+        promoted = {}
+        for p in probes():
+            if isinstance(p.get("promoted"), dict) and p["promoted"].get("test"):
+                promoted.setdefault(p["promoted"]["test"], []).append(p["id"])
         for f in all_files():
             if f in rg_tree:
                 continue
             if matches(f, cfg["protected_globs"]):
                 fails.append(f"Anti-gaming: protected file added after red gate: {f}")
             elif matches(f, cfg["test_globs"]) and not matches(f, cfg["always_allowed"]):
-                warns.append(f"Test file added after red gate (not part of the gate): {f}")
+                if f in promoted:
+                    info.append(f"Promoted probe test (added after red gate): {f} (for {', '.join(promoted[f])})")
+                else:
+                    warns.append(f"Test file added after red gate (not part of the gate): {f}")
         # 1b. the task's sweeps (never committed) byte-identical to the red-gate snapshot
         rg_meta = json.loads(state_file(rg_state, "redgate.json") or "{}")
         rg_sweeps = rg_meta.get("sweeps") or {}
@@ -3643,6 +3708,13 @@ def cmd_finish_task(args):
     tip = ref_sha(f"refs/heads/{branch}", cwd=main_wt)
     if not tip:
         die(f"branch {branch} is gone, so there is nothing to finish")
+    try:
+        saved = json.loads(state_file(st, PROBES) or "[]")
+    except ValueError:
+        saved = []
+    unkept = unkept_probes(saved if isinstance(saved, list) else [])
+    if unkept:
+        die(f"saved probes not promoted or waived: {', '.join(unkept)}; " + KEEP_HINT)
     vrow = next((r for r in (harness_log() if wt else []) if r[2].startswith("harness: verdict pass")), None)
     if wt and not vrow:
         die("no PASS verdict recorded for this task")
@@ -4530,6 +4602,9 @@ def cmd_verdict(args):
         unchecked = [a for a in acs(text) if a not in checked]
         if unchecked:
             problems.append("ACs not ticked in §11.1: " + ", ".join(unchecked))
+        unkept = unkept_probes(probes())
+        if unkept:
+            problems.append("saved probes not promoted or waived: " + ", ".join(unkept) + "; " + KEEP_HINT)
         if problems:
             die("PASS refused:\n  - " + "\n  - ".join(problems))
         # The final gate reuses the stored pass only if nothing in its key changed and the pass is anchored
@@ -4667,7 +4742,7 @@ def run_tracked(args):
             attrs.update(ok=code == 0, exit=code, ms=int((time.monotonic() - t0) * 1000))
             if code == 0:
                 attrs.pop("reason", None)
-            human = args.cmd in HUMAN_ONLY or (args.cmd == "probe" and args.action == "drop")
+            human = args.cmd in HUMAN_ONLY or (args.cmd == "probe" and args.action in ("drop", "waive"))
             emit("command", common, TEL.get("task") or slug, command=args.cmd,
                  target=getattr(args, target) if target else None, actor="human" if human else None, **attrs)
 
@@ -4741,14 +4816,16 @@ def main():
     s.add_argument("--out", metavar="DIR", help="write the copies to DIR instead, outside the task folder, the "
                                                 "main checkout and .git (one per parallel sweeper)")
     s.set_defaults(f=cmd_baseline)
-    s = sub.add_parser("probe", help="saved probes: add (a sweep that found a defect), list, run; "
-                                     "drop is HUMAN ONLY")
-    s.add_argument("action", choices=["add", "list", "run", "drop"])
-    s.add_argument("target", nargs="?", metavar="SCRIPT_OR_ID", help="add: the probe script; drop: the probe id")
+    s = sub.add_parser("probe", help="saved probes: add (a sweep that found a defect), list, run, promote (to a "
+                                     "tracked regression test); drop and waive are HUMAN ONLY")
+    s.add_argument("action", choices=["add", "list", "run", "promote", "drop", "waive"])
+    s.add_argument("target", nargs="?", metavar="SCRIPT_OR_ID",
+                   help="add: the probe script; promote, drop, waive: the probe id")
+    s.add_argument("--test", metavar="PATH", help="promote: the tracked regression test that keeps the probe")
     s.add_argument("--issue", metavar="RV-n", help="add: the §11.2 issue whose defect class the probe checks")
     s.add_argument("--run", metavar="CMD", help="add: how to run it, e.g. \"deno run {file} {base}\" ({base} is the base copies' folder; default by extension: "
                                                 ".py, .sh, .js/.mjs/.cjs)")
-    s.add_argument("--name", help="drop: your full name"); s.add_argument("--reason", help="drop: why")
+    s.add_argument("--name", help="drop, waive: your full name"); s.add_argument("--reason", help="drop, waive: why")
     s.set_defaults(f=cmd_probe)
     s = sub.add_parser("sweep-run", help="run a sweep command under the machine-wide sweep lock (one sweep at a "
                                          "time on this machine): sweep-run -- <command> [args...]")
