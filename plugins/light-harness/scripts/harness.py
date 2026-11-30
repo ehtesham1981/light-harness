@@ -3277,6 +3277,20 @@ def reuse_anchored(entry: dict) -> bool:
         return False
 
 
+def anchored_hit():
+    """The stored verify pass that `verdict pass` would reuse now (same key, anchored in the audit trail), or
+    None. Runs nothing."""
+    try:
+        rg_ok, _, rg_state = redgate_state()
+        if not rg_ok:
+            return None
+        appr = latest("harness: plan-approved")
+        entry = load_reuse(reuse_key(load_config(), probes(), rg_state, appr[1] if appr else ""))
+        return entry if entry and reuse_anchored(entry) else None
+    except (Exception, SystemExit):  # noqa: BLE001 - no reusable pass
+        return None
+
+
 def verdict_source(decision: dict) -> str:
     """The §11.4 text for how the PASS verdict's suite run was obtained: the reused verify's label and key,
     or a fresh run."""
@@ -4607,6 +4621,14 @@ def cmd_verdict(args):
             problems.append("saved probes not promoted or waived: " + ", ".join(unkept) + "; " + KEEP_HINT)
         if problems:
             die("PASS refused:\n  - " + "\n  - ".join(problems))
+        # Review is the final stage (issue #37): the verdict reuses the anchored verify pass on exactly this
+        # tree, or is refused, so nothing heavy runs after the review. `--fresh` is the explicit opt-in to
+        # running the suite here.
+        if not args.fresh and anchored_hit() is None:
+            die("PASS refused: there is no passing `light-harness verify` on exactly this tree and configuration "
+                f"({reuse_report(load_config())}), so the review didn't see what would be passed. Nothing was "
+                "run. Re-run `light-harness verify`, have the reviewer review again, then record the verdict "
+                "(`verdict pass --fresh` runs the suite here instead).")
         # The final gate reuses the stored pass only if nothing in its key changed and the pass is anchored
         # in the audit trail (so a cache file written by other means runs fresh); `--fresh` always runs
         if not verify(fresh=args.fresh, require_anchor=True):
