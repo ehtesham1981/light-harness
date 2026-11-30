@@ -545,6 +545,41 @@ def task_test_files(cfg, base=None) -> list[str]:
     return [f for f in tests if f in changed]
 
 
+# Task-scoped sweeps (issue #37): the test-author's generated sweeps live in the task's own
+# .light-harness/sweeps/ (ignored by git), so they never enter the tracked tree and no later task runs
+# them. The red gate snapshots them into the audit trail; verify checks them byte for byte and runs them.
+SWEEPS = f"{LIVE}/sweeps"
+SWEEPS_RECORD = "sweeps.json"              # the sweep files' text, in the red-gate record
+
+
+def _sweep_dir_files() -> list[str]:
+    """Every regular file in the task's sweep folder (helpers too), as sorted ROOT-relative posix paths.
+    Links and test-tool caches are left out."""
+    top = ROOT / SWEEPS
+    if not top.is_dir() or _is_link(top):
+        return []
+    out = []
+    for d, dirs, files in os.walk(top):
+        dirs[:] = sorted(x for x in dirs if x not in CACHE_DIRS and not _is_link(Path(d) / x))
+        for f in files:
+            p = Path(d) / f
+            if p.is_file() and not p.is_symlink():
+                out.append(p.relative_to(ROOT).as_posix())
+    return sorted(out)
+
+
+def task_sweep_files(cfg) -> list[str]:
+    """The task's sweep tests: files in .light-harness/sweeps/ whose path inside that folder matches
+    test_globs (other files there are helpers: snapshotted with the sweeps, not run)."""
+    pre = SWEEPS + "/"
+    return [f for f in _sweep_dir_files() if matches(f[len(pre):], cfg["test_globs"])]
+
+
+def sweep_snapshot() -> dict[str, str]:
+    """{path: sha256 of its raw bytes} for every file in the sweep folder."""
+    return {f: hashlib.sha256((ROOT / f).read_bytes()).hexdigest() for f in _sweep_dir_files()}
+
+
 def changed_files(base: str) -> list[str]:
     tracked = git("diff", "--name-only", base).splitlines()
     untracked = git("ls-files", "--others", "--exclude-standard").splitlines()
@@ -2786,6 +2821,23 @@ def run_suite(cfg: dict, gate: str, files=None, scope: str | None = None) -> tup
     return ret
 
 
+def run_sweeps(cfg: dict, gate: str, files: list[str], cache: str | None = None,
+               key: str | None = None) -> tuple[int, str, dict]:
+    """The task's sweeps as their own pass (scope "sweep"), after the regression suite; returns
+    run_tests's tuple."""
+    with suite_timer(gate, cache, key, scope="sweep") as run:
+        ret = run_tests(cfg, files=files)
+        run["rc"] = ret[0]
+    return ret
+
+
+def combined_rc(cfg: dict, *codes: int) -> int:
+    """One exit code for several runs of a gate: the first that is neither 0 nor a red exit code (a
+    collection or usage error), else the first non-zero, else 0."""
+    red = set(cfg.get("red_exit_codes") or [1])
+    return next((c for c in codes if c and c not in red), next((c for c in codes if c), 0))
+
+
 def tail(s: str, n: int = 25) -> str:
     return "\n".join(s.strip().splitlines()[-n:])
 
@@ -3165,6 +3217,18 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
                 fails.append(f"Anti-gaming: protected file added after red gate: {f}")
             elif matches(f, cfg["test_globs"]) and not matches(f, cfg["always_allowed"]):
                 warns.append(f"Test file added after red gate (not part of the gate): {f}")
+        # 1b. the task's sweeps (never committed) byte-identical to the red-gate snapshot
+        rg_meta = json.loads(state_file(rg_state, "redgate.json") or "{}")
+        rg_sweeps = rg_meta.get("sweeps") or {}
+        now_sweeps = sweep_snapshot()
+        for f in sorted(set(rg_sweeps) | set(now_sweeps)):
+            if f not in now_sweeps:
+                fails.append(f"Anti-gaming: sweep file deleted after red gate: {f}")
+            elif f not in rg_sweeps:
+                fails.append(f"Anti-gaming: sweep file added after red gate: {f}")
+            elif now_sweeps[f] != rg_sweeps[f]:
+                fails.append(f"Anti-gaming: sweep file modified after red gate: {f}")
+        sweeps = [f for f in task_sweep_files(cfg) if f in rg_sweeps]
 
         # 2. green: full suite passes and every red-gate test now passes. A fully passing run of the
         #    suite and the probes on exactly this code is reused for a while (see reuse_key).
@@ -3175,7 +3239,7 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
             cache, hit = "miss", None
         LAST_VERIFY.update(cache=cache, key=key, label=hit.get("label", "?") if hit else None)
         gate = "review" if get_status(text) == "Review" else "verify"
-        reused = ""
+        reused, sweep_rc = "", 0
         if hit:
             with base_lock():
                 restore_aside()  # what a run would have done: put back copies a killed run left aside
@@ -3190,8 +3254,15 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
             try:
                 with suite_timer(gate, cache, key) as run:
                     rc, out, results = run_tests(cfg)
-                    probe_runs = run_probes(saved)
                     run["rc"] = rc
+                if sweeps:  # their own pass, after the regression suite
+                    src, sout, sresults = run_sweeps(cfg, gate, sweeps, cache, key)
+                    sweep_rc = src
+                    if src:
+                        fails.append(f"Green gate: sweeps failed (exit {src})\n```\n{tail(sout)}\n```")
+                    results = {**results, **sresults}
+                    LAST_RESULTS.update(sresults)
+                probe_runs = run_probes(saved)
             except SuiteTimeout:
                 drop_reuse()  # a timed-out run is a failing real run
                 raise
@@ -3199,12 +3270,13 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
                 warns.append(f"Suite cleanup: {label} left {n} entries in its temp folder (more than "
                              f"{LEFTOVER_LIMIT}); the suite's own clean-up looks broken")
         TEL["reused"] = bool(hit)
-        green = rc == 0
+        green = rc == 0 and sweep_rc == 0
         if rc != 0:
             fails.append(f"Green gate: test suite failed (exit {rc})\n```\n{tail(out)}\n```")
         else:
             info.append(f"Green gate: test suite passed ({len(results) or '?'} tests{reused})")
-        rg_meta = json.loads(state_file(rg_state, "redgate.json") or "{}")
+        if sweeps and not sweep_rc:
+            info.append(f"Task sweeps: all {len(sweeps)} file(s) pass{reused}")
         if results:
             for name in rg_meta.get("tests", []):
                 outcome = results.get(name)
@@ -3301,8 +3373,8 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
 
     # 5. traceability: every AC exercised by this task's tests (earlier tasks may reuse AC ids), and
     #    every rule over an input space swept by a [sweep]-tagged test
-    texts = {f: (ROOT / f).read_text(encoding=UTF8, errors="ignore") for f in task_test_files(cfg)
-             if (ROOT / f).is_file()}
+    texts = {f: (ROOT / f).read_text(encoding=UTF8, errors="ignore")
+             for f in task_test_files(cfg) + task_sweep_files(cfg) if (ROOT / f).is_file()}
     alltests = "\n".join(texts.values())
     missing = [a for a in acs(text) if not re.search(rf"\b{a}\b", alltests)]
     if missing:
@@ -4256,10 +4328,22 @@ def cmd_redgate(args):
         die(f"no test files found (see test_globs in {LIVE}/config.json)")
     base = task_base_row()
     mine = task_test_files(cfg, base)
-    if not mine:
+    sweeps = task_sweep_files(cfg)
+    if not mine and not sweeps:
         die("no test files were added or changed in this task; write this task's tests first")
-    alltests = "\n".join((ROOT / f).read_text(encoding=UTF8, errors="ignore")
-                         for f in mine if (ROOT / f).is_file())
+    if sweeps and not cfg.get("test_cmd_files"):
+        die(f"this task has sweep tests in {SWEEPS}/, but {LIVE}/config.json has no `test_cmd_files` to run "
+            "them with: the test command with a `{files}` element, e.g. [\"python3\", \"-m\", \"pytest\", \"-q\", "
+            "\"{files}\"]. It belongs in the plan's config: set it during /light-harness:task-plan, before approval.")
+    snap = sweep_snapshot()
+    sweep_texts = {}
+    for f in snap:
+        try:
+            sweep_texts[f] = (ROOT / f).read_bytes().decode(UTF8)
+        except UnicodeDecodeError:
+            die(f"{f} isn't UTF-8 text; keep the sweep folder to text files")
+    alltests = "\n".join([(ROOT / f).read_text(encoding=UTF8, errors="ignore")
+                          for f in mine if (ROOT / f).is_file()] + [sweep_texts[f] for f in sweeps])
     missing = [a for a in acs(text) if not re.search(rf"\b{a}\b", alltests)]
     if missing:
         die(f"this task's tests don't reference: {', '.join(missing)} (each AC needs at least one test)")
@@ -4272,6 +4356,10 @@ def cmd_redgate(args):
     preserve = [b for b, s in specs.items() if s["kind"] == "Preservation"]
     print_runner_warning(cfg)
     rc, out, results = run_suite(cfg, "redgate")
+    if sweeps:  # their own pass, after the regression suite
+        src, sout, sresults = run_sweeps(cfg, "redgate", sweeps)
+        rc, out = combined_rc(cfg, rc, src), (out + "\n" + sout).strip()
+        results = {**results, **sresults}
     if rc == 0:
         die("tests PASS before implementation — they don't prove anything yet. "
             "The test-author must write tests that fail against the stubs.")
@@ -4286,13 +4374,14 @@ def cmd_redgate(args):
     # the base code. It is recognised by its tag (`BR-n [sweep]` for a Preservation rule, on that test in
     # that module) and its own name (`…sweep…`); listed for the reviewer instead of refused.
     names = sweep_test_names({f: (ROOT / f).read_text(encoding=UTF8, errors="ignore") for f in mine
-                              if (ROOT / f).is_file()}, preserve) if preserve else set()
-    sweeps = [n for n in passing if is_tagged_sweep(n, names)]
-    passing = [n for n in passing if n not in sweeps]
+                              if (ROOT / f).is_file()} | {f: sweep_texts[f] for f in sweeps}, preserve) \
+        if preserve else set()
+    passing_sweeps = [n for n in passing if is_tagged_sweep(n, names)]
+    passing = [n for n in passing if n not in passing_sweeps]
     broken = sorted(n for n in existing if results[n] != "passed")
     skipped = sorted(n for n, o in results.items() if o == "skipped")
     errors = sorted(n for n, o in results.items() if o == "error")
-    TEL.update(new_tests=len(set(results) - existing), passing_new=len(passing), passing_sweeps=len(sweeps),
+    TEL.update(new_tests=len(set(results) - existing), passing_new=len(passing), passing_sweeps=len(passing_sweeps),
                skipped=len(skipped), errored=len(errors), existing_broken=len(broken))
     if skipped:
         die("skipped tests at red gate: " + ", ".join(skipped))
@@ -4303,11 +4392,13 @@ def cmd_redgate(args):
                "the test's own name contains `sweep` and its docstring or title holds `BR-n [sweep]` for a "
                "[Preservation] rule." if preserve else ""))
     meta = {"tests": sorted(results), "existing": sorted(existing), "passing_at_red": passing,
-            "passing_sweeps": sweeps, "allow_passing": args.allow_passing, "base": snap_of(base[1]) if base else None,
+            "passing_sweeps": passing_sweeps, "allow_passing": args.allow_passing, "base": snap_of(base[1]) if base else None,
             "plan_hash": plan_hash(text), "when": now()}
+    if snap:
+        meta["sweeps"] = snap
     new_count = len(results) - len(existing)
     lines = [f"**Passed** {now()} — {new_count if results else '?'} new tests, all failing against stubs"
-             + (f" apart from {len(sweeps)} Preservation sweep(s)." if sweeps else "."),
+             + (f" apart from {len(passing_sweeps)} Preservation sweep(s)." if passing_sweeps else "."),
              f"- Test files locked: {', '.join(tests)}",
              f"- ACs covered: {', '.join(acs(text))}"]
     if existing:
@@ -4316,13 +4407,18 @@ def cmd_redgate(args):
         lines.append(f"- ⚠ Existing tests failing against the stubs (must pass again at verify): {', '.join(broken)}")
     if errors:
         lines.append(f"- ⚠ {len(errors)} tests errored (not failed) at red gate: {', '.join(errors)}")
-    if sweeps:
+    if snap:
+        lines.append(f"- Task sweeps locked ({SWEEPS}/, never committed): {', '.join(snap)}")
+    if passing_sweeps:
         lines.append(f"- Preservation sweeps passing on stubs that keep the base code (expected; "
-                     f"{', '.join(preserve)}): {', '.join(sweeps)}")
+                     f"{', '.join(preserve)}): {', '.join(passing_sweeps)}")
     if passing:
         lines.append(f"- ⚠ Allowed passing at red gate ({args.allow_passing}): {', '.join(passing)}")
     set_block("redgate", "\n".join(lines))
-    record(f"harness: red-gate [plan:{plan_hash(text)}]", {"redgate.json": json.dumps(meta, indent=2) + "\n"})
+    extra = {"redgate.json": json.dumps(meta, indent=2) + "\n"}
+    if snap:
+        extra[SWEEPS_RECORD] = json.dumps(sweep_texts, indent=2) + "\n"
+    record(f"harness: red-gate [plan:{plan_hash(text)}]", extra)
     print("✓ Red gate passed; tests are locked. Implement until green, then run `verify`.")
 
 
