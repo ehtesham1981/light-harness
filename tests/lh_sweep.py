@@ -8,6 +8,7 @@ The sweep toy differs from lh_toy's in three ways:
   junit format; a test's classname is its path without the extension, `/` as `.`, leading dots dropped);
 - §2 holds `BR-1 [Invariant]` (with its four parts) and §8.4 its `BR-1 [sweep]` entry, so the red gate needs
   a `BR-1 [sweep]`-tagged test;
+- a test that raises an exception class named `Skipped` is reported as skipped (exit 0, junit `<skipped/>`);
 - the sweep (`SWEEP`, written to `.light-harness/sweeps/test_br1_sweep.py` by the tests) appends a line to
   the file named by `LHT_SWEEP_LOG` each time it runs (the run counter, outside the repo), and fails when
   `LHT_SWEEP_FAIL` is set.
@@ -62,19 +63,21 @@ def main(argv):
                     fn()
                     cases.append((name, key, "passed", ""))
                 except Exception as e:
-                    cases.append((name, key, "failed", "%s: %s" % (type(e).__name__, e)))
+                    kind = "skipped" if type(e).__name__ == "Skipped" else "failed"
+                    cases.append((name, key, kind, "%s: %s" % (type(e).__name__, e)))
     for e in errors:
         print("toy-files: ERROR collecting " + e)
     for mod, fn, outcome, msg in cases:
         print("toy-files: %s::%s %s%s" % (mod, fn, outcome, " (%s)" % msg if msg else ""))
-    counts = [(k, sum(c[2] == k for c in cases)) for k in ("passed", "failed")]
+    counts = [(k, sum(c[2] == k for c in cases)) for k in ("passed", "failed", "skipped")]
     print("toy-files: " + ", ".join("%d %s" % (v, k) for k, v in counts) + ", %d errors" % len(errors))
     rc = 2 if errors else 5 if not cases else 1 if dict(counts)["failed"] else 0
     if junit and not errors:
         with open(junit, "w", encoding="utf-8") as fh:
             fh.write('<?xml version="1.0" encoding="utf-8"?>\n<testsuites><testsuite name="toy-files">')
             for mod, fn, outcome, msg in cases:
-                child = "<failure message=%s/>" % quoteattr(msg) if outcome == "failed" else ""
+                child = {"failed": "<failure message=%s/>" % quoteattr(msg),
+                         "skipped": "<skipped message=%s/>" % quoteattr(msg)}.get(outcome, "")
                 fh.write("<testcase classname=%s name=%s>%s</testcase>" % (quoteattr(mod), quoteattr(fn), child))
             fh.write("</testsuite></testsuites>\n")
     return rc
