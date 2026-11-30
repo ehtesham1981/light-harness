@@ -22,24 +22,28 @@ Light Harness runs from the plugin and keeps nothing in the work repo: no files,
 
    **Inside a task folder** (`Task: <name> (folder …)`): this session was opened in the task folder itself. Carry on below without `--task`. If status is beyond Initialize, ask before re-initialising, as above.
 
-2. **Interview the human, one question at a time.** Wait for each answer. Ask follow-ups where an answer is vague. Cover, in order:
-   1. **Goal**: what outcome, for whom, and why now?
-   2. **Inputs and outputs**: where does the data come from (ask for a sample file or payload and save it under `samples/`), and what exactly should be produced?
-   3. **Business rules**: the rules the logic must follow, with thresholds, precedence, rounding, time zones, and what to do with invalid or duplicate input. Restate each one precisely and get confirmation. When a rule holds for every input rather than for a few examples ("existing outcomes don't change", "the guard blocks every write into X", "the parser reads every legacy file"), tag it `[Preservation]` (outcomes unchanged from the base commit, apart from listed changes) or `[Invariant]` (a property of every input), and ask for its four parts as sub-bullets: `Input space:` (the dimensions and their values), `Oracle:` (the base-commit code, a reference, or a property), `Unacceptable failure:` (the failure direction that is never acceptable) and `Allowed changes:` (the outcomes this task may change, or `none`). Untagged rules are Example rules.
-   4. **Examples**: at least one happy path, one edge case and one error case, each with concrete input and exact expected output. Offer to draft examples from the rules for the human to correct.
-   5. **Acceptance criteria**: propose 3–7 testable criteria in Given/When/Then form derived from the answers so far. Ask the human to accept, edit or add.
+2. **Read the request first, before asking anything.** Read the issue or request text, and the code or tests it names (only those: exploring the codebase is the plan stage's job). Save any sample file or payload the human gives under `samples/`.
+
+3. **Draft §1–§6 and show the draft.** Write the draft into the task's contract (`.tasks/<name>/.light-harness/contract.md`) and show the human a compact version. Label every detail you inferred rather than read `Assumption:` (e.g. `Assumption: duplicate rows are skipped and counted in the summary`), so the human can see at a glance what to check. Cover:
+   1. **Goal**: what outcome, for whom, and why now.
+   2. **Inputs and outputs**: where the data comes from and what exactly should be produced.
+   3. **Business rules**: the rules the logic must follow, with thresholds, precedence, rounding, time zones, and what to do with invalid or duplicate input, each stated precisely. When a rule holds for every input rather than for a few examples ("existing outcomes don't change", "the guard blocks every write into X", "the parser reads every legacy file"), tag it `[Preservation]` (outcomes unchanged from the base commit, apart from listed changes) or `[Invariant]` (a property of every input), with its four parts as sub-bullets: `Input space:` (the dimensions and their values), `Oracle:` (the base-commit code, a reference, or a property), `Unacceptable failure:` (the failure direction that is never acceptable) and `Allowed changes:` (the outcomes this task may change, or `none`). Untagged rules are Example rules.
+   4. **Examples**: at least one happy path, one edge case and one error case, each with concrete input and exact expected output.
+   5. **Acceptance criteria**: 3–7 testable criteria in Given/When/Then form.
    6. **Constraints and scope**: systems it may and may not touch, data sensitivity, performance or scale, deadline, expected lifespan, and what's explicitly out of scope.
 
-   Keep it to about 8 questions unless the task is genuinely complex. Never invent rules or expected outputs; anything unconfirmed goes in §6 Open Questions.
+   Use the IDs `BR-n`, `EX-n` and `AC-n` (numbered from 1 in every task). Every AC must be observable and testable. Edit only §1–§6.
 
-3. **Fill the task's contract §1–§6** (`.tasks/<name>/.light-harness/contract.md`) with the confirmed answers, using the IDs `BR-n`, `EX-n` and `AC-n` (numbered from 1 in every task). Every AC must be observable and testable. Edit only these sections.
+   **Level.** Propose a Level for §1 from the request and the files it will likely touch, as `**Level:** small|standard|critical — <one-line reason>`, and ask the human to confirm it with the draft. `small`: a contained change (one or a few files, no shared logic, nothing that gates other work); it gets at most 5 open questions, seeded sweeps of at most 200 cases and test files of at most 200 KB. `standard`: the default, today's full process. `critical`: high risk (security, data loss, a gate many tasks rely on); for now it runs like `standard`, and is recorded and shown in `metrics`. For example: `**Level:** small — one display file, no shared logic`. A contract with no Level line counts as `standard`.
 
-4. Show the human a compact summary (goal, rules, examples, ACs, open questions) and ask for explicit confirmation. Apply any corrections.
+4. **Ask only what changes scope, behaviour or risk.** Ask at most 3 questions per message. Phrase each as what the user will experience, not as an implementation choice, and give a concrete example and a recommended default, e.g. "When an upload has duplicate rows, should the user see them skipped with a count in the summary (recommended default), or should the whole upload be refused? Example: 3 duplicates in 500 rows → '497 imported, 3 duplicates skipped'." Decide everything else yourself and label it `Assumption:` in the draft. Never invent rules or expected outputs the human hasn't seen; anything still unresolved goes in §6 Open Questions.
 
-5. Run `light-harness set-status Initialize --task <name>`. If the gate fails, fix the contract and retry.
+5. **Confirm in one pass.** Ask the human to confirm the draft, the Level and your defaults in one pass: they reply with corrections only, and everything they don't change stands. Record an unchanged default in §6 as `<question> — <answer> (default accepted)`. Apply the corrections; ask again only about what a correction leaves unclear.
 
-6. Finish with: status, AC count, open questions, and "Next: `/light-harness:task-plan`".
+6. Run `light-harness set-status Initialize --task <name>`. If the gate fails, fix the contract and retry.
 
-Don't explore the codebase, write a plan, or write any code in this stage.
+7. Finish with: status, Level, AC count, open questions, and "Next: `/light-harness:task-plan`".
+
+Don't explore the codebase beyond what the request names, write a plan, or write any code in this stage.
 
 <!-- Copyright 2026 Ehtesham Ahmed. Part of Light Harness (see NOTICE). SPDX-License-Identifier: Apache-2.0 -->

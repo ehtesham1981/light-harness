@@ -23,6 +23,10 @@ Verdict reuse (2.1):
 - `verdict pass` reuses the stored pass when its key is unchanged and the pass is anchored in the audit trail, and runs fresh otherwise; `verdict pass --fresh` forces a run.
 Guard speed (2.1.1):
 - The session start records the Python interpreter once, so the guard and the CLI skip the version probe on every call; a plain `Read` is decided in the shell without starting Python. Guard decisions are unchanged.
-CLI (on PATH in Claude Code sessions): `light-harness`. KPIs: `light-harness metrics`, including each task's time split into agent, human and idle time and its test-suite cost: suite runs, cache hit rate and suite minutes (engineer KPIs are opt-in, under a nickname).
+Fewer questions, fewer review rounds:
+- Levels: §1 has `**Level:** small|standard|critical — reason`, proposed by `task-init` for you to confirm (no line = standard). `task-init` reads the request first, shows a draft with `Assumption:` labels, and asks at most 3 questions per message, each with an example and a recommended default. A `small` task allows at most 5 open questions, seeded sweeps of at most 200 cases (unless a rule is tagged `[Invariant, critical]`) and test files up to 200 KB; `critical` runs like `standard` for now.
+- Review rounds: the round (1 + times in Rework) shows in `status` and the verdict. From round 3, an issue that is neither a regression nor inside the approved sweep may be a Follow-up: it doesn't block, and the verdict prints a `gh issue create` command for it. Every Critical/High/Medium issue states `Direction: wrong result`; a more-work issue is Low. Round-1 sweep generators are frozen for later rounds.
+- The reviewer and sweeper can't write: the guard blocks their edits except the reviewer's contract edits, and `verdict pass` refuses when tracked files changed since Review began.
+CLI (on PATH in Claude Code sessions): `light-harness`. KPIs: `light-harness metrics`, including each task's level and a by-level table, each task's time split into agent, human and idle time and its test-suite cost: suite runs, cache hit rate and suite minutes (engineer KPIs are opt-in, under a nickname).
 
 Full documentation: see the repository README.

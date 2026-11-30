@@ -8,6 +8,12 @@ Allowed changes (BR-7, Q-10): the §11.4 line `Suite and probes: fresh run`, and
 (`harness: verify-pass …`) when the passing run's digest is new. Both are taken out of the current side before
 comparing; the anchor commits are checked on their own: exactly one in a passing cell whose tree changed, none in
 a passing cell with an unchanged tree (the Review verify already anchored the same digest), none in a failing cell.
+
+Issue #22 changed two things on purpose, so they are taken out too: the verdict block's last line `Review round:
+N` is stripped (tests/test_review_rounds.py checks it), and the `tree=changed` cells, whose src/t.py is edited
+after Review began, are now refused by BR-13 before any run instead of compared with the golden file: exit 1, the
+refusal naming src/t.py, status Review, no suite or probe run, no verdict block or commit
+(tests/test_review_guard.py checks the rule itself).
 """
 from __future__ import annotations
 
@@ -29,7 +35,10 @@ import verdict_scenarios as VS  # noqa: E402
 
 GOLDEN = HERE / "golden" / "verdict_fresh_base.json"
 FRESH_LINE = "Suite and probes: fresh run"
+ROUND_LINE = re.compile(r"Review round: \d+")
 ANCHOR_PREFIX = "harness: verify-pass"
+BR13_REFUSAL = ("✗ PASS refused: tracked files changed since Review began: src/t.py. A reviewer or sweeper must not "
+                "change the work: restore them, or record FAIL so the implementer handles them in Rework.")
 WORKERS = max(2, min(6, (os.cpu_count() or 2)))
 
 
@@ -47,9 +56,11 @@ def _run(template: VL.Lab, dest: Path, cell: dict) -> dict:
 
 
 def strip_allowed(obs: dict) -> tuple[dict, int]:
-    """(the observation without BR-7's allowed changes, how many verify-pass anchor commits it had)."""
+    """(the observation without BR-7's allowed changes and issue #22's `Review round: N` line, how many
+    verify-pass anchor commits it had)."""
     obs = dict(obs)
-    obs["verdict_block"] = "\n".join(l for l in obs["verdict_block"].split("\n") if l != FRESH_LINE)
+    obs["verdict_block"] = "\n".join(l for l in obs["verdict_block"].split("\n")
+                                     if l != FRESH_LINE and not ROUND_LINE.fullmatch(l))
     anchors = [s for s in obs["new_subjects"] if s.startswith(ANCHOR_PREFIX)]
     obs["new_subjects"] = [s for s in obs["new_subjects"] if not s.startswith(ANCHOR_PREFIX)]
     return obs, len(anchors)
@@ -84,6 +95,15 @@ def test_br7_sweep_fresh_verdict_matches_base(template, tmp_path):
         name = VS.name(cell)
         want = golden[name]
         got, anchors = strip_allowed(obs)
+        if cell["tree"] == "changed":   # issue #22 BR-13: refused before any run
+            refused = {"exit": 1, "suite_runs": 0, "probe_runs": 0, "status": "Review", "refusal": [BR13_REFUSAL],
+                       "verdict_block": "_Pending._", "new_subjects": [], "suite_events": []}
+            for k, v in refused.items():
+                if got.get(k) != v:
+                    bad.append(f"{name}: {k}: got {got.get(k)!r}, expected the BR-13 refusal's {v!r}")
+            if anchors:
+                bad.append(f"{name}: {anchors} verify-pass anchor commits, expected 0")
+            continue
         for k in want:
             if k == "verify_block":
                 if without_suite_output(got.get(k) or "") != without_suite_output(want[k]):
