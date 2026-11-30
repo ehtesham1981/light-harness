@@ -11,13 +11,18 @@ Install:
 Commands: `/light-harness:task-init`, `/light-harness:task-plan`, `/light-harness:task-implement`, `/light-harness:task-review`.
 Subagents: `light-harness:explorer`, `light-harness:test-author`, `light-harness:reviewer`, `light-harness:sweeper` (sweeps input-space rules in parallel with the reviewer; `parallel` in the task config, default 3, at most 4).
 Review speed (1.8):
-- `verify` reuses a passing run of the suite and probes for as long as its key (code, locked tests, probes, config, harness version and the run environment) is unchanged, however old it is; it says `cached, key <12 hex>`, and `status` shows it too. `verify --fresh` re-runs. `verdict pass` reuses the stored pass when its key is unchanged and the pass is anchored in the audit trail, and runs fresh otherwise; `verdict pass --fresh` forces a run.
+- `verify` reuses a passing run of the suite and probes for as long as its key (code, locked tests, probes, config, harness version and the run environment) is unchanged, however old it is; it says `cached, key <12 hex>`, and `status` shows it too. `verify --fresh` re-runs.
 - Saved probes run in parallel under `probe_timeout`.
 - `baseline --out <dir>` (a new or empty folder) gives each sweeper its own base copies.
 Parallel tasks share the machine (2.0):
-- Suite and probe runs take a machine-wide run slot (`git config --global lightharness.slots N`, default cores ÷ 8) and wait, saying who is ahead, when all are taken. `{concurrency}` in `test_cmd` becomes cores ÷ slots.
+- Suite and probe runs take a machine-wide run slot (`git config --global lightharness.slots N`, default cores ÷ 8) and wait, saying who is ahead, when all are taken. `{concurrency}` in `test_cmd` becomes cores ÷ slots; slots alone doesn't cap how many test files one run starts, so the gates warn when a parallel runner has no `{concurrency}`.
+- A human can record a concurrency or timeout change after approval with `amend-config --task <name> --name "Full Name" --reason "..."` (human-only; audited; no re-approval or new red gate).
 - A suite past `suite_timeout` (default 3600 s) is killed with its process tree and fails the gate with exit 124. A killed run's lock or slot is taken over at once on every OS, and its orphaned suite is stopped.
 - Each run gets its own empty TEMP folder (`<drive>:\lh-tmp\…` on Windows, `$TMPDIR/lh/…` elsewhere), removed afterwards (one user per machine in this version; see the README).
+Verdict reuse (2.1):
+- `verdict pass` reuses the stored pass when its key is unchanged and the pass is anchored in the audit trail, and runs fresh otherwise; `verdict pass --fresh` forces a run.
+Guard speed (2.1.1):
+- The session start records the Python interpreter once, so the guard and the CLI skip the version probe on every call; a plain `Read` is decided in the shell without starting Python. Guard decisions are unchanged.
 Fewer questions, fewer review rounds:
 - Levels: §1 has `**Level:** small|standard|critical — reason`, proposed by `task-init` for you to confirm (no line = standard). `task-init` reads the request first, shows a draft with `Assumption:` labels, and asks at most 3 questions per message, each with an example and a recommended default. A `small` task allows at most 5 open questions, seeded sweeps of at most 200 cases (unless a rule is tagged `[Invariant, critical]`) and test files up to 200 KB; `critical` runs like `standard` for now.
 - Review rounds: the round (1 + times in Rework) shows in `status` and the verdict. From round 3, an issue that is neither a regression nor inside the approved sweep may be a Follow-up: it doesn't block, and the verdict prints a `gh issue create` command for it. Every Critical/High/Medium issue states `Direction: wrong result`; a more-work issue is Low. Round-1 sweep generators are frozen for later rounds.
