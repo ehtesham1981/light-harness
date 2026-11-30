@@ -229,6 +229,7 @@ FLAVOURS = {
     "py-default": ("py", False, "new", None),
     "py-default-base": ("py", False, "base", None),
     "fake-scoped": ("fake", True, "new", None),
+    "fake-default": ("fake", False, "new", None),
     "fake-scoped-inv": ("fake", True, "new", "Invariant"),
     "fake-scoped-pres": ("fake", True, "new", "Preservation"),
     "fake-nobase-scoped": ("fake-nobase", True, "new", None),

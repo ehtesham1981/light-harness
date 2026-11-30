@@ -52,7 +52,7 @@ Work through §8.3 step by step:
 
 ### 5. Verify
 Run `light-harness verify --task <name>`. This checks:
-- **Red-gate integrity**: locked tests and protected files are byte-identical; every red-gate test now runs and passes.
+- **Red-gate integrity**: locked tests and protected files are byte-identical; every red-gate test now runs and passes, and so does every test that passed before the task (the baseline), in either red-gate mode. Renaming, deleting or skipping one of those fails `verify`.
 - **Green**: the full suite passes.
 - **Anti-gaming**: no runtime sniffing, skips, or focus markers since approval; warns on broad exception handlers, coverage exclusions, mocks in implementation code, and comparisons against test literals.
 - **Anti-drift**: plan unchanged since approval; every changed file is in §8.1 scope or declared in §10.3.

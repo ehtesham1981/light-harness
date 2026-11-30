@@ -547,18 +547,23 @@ def task_test_files(cfg, base=None) -> list[str]:
     return [f for f in tests if f in changed]
 
 
+# Path listings use -z: without it git C-quotes a name with non-ASCII bytes (core.quotepath, on by default),
+# and `"tests/t\303\251st.py"` would match no glob and be no test file at all.
+def untracked_files() -> list[str]:
+    return [f for f in git("ls-files", "-z", "--others", "--exclude-standard").split("\0") if f]
+
+
 def changed_files(base: str) -> list[str]:
-    tracked = git("diff", "--name-only", base).splitlines()
-    untracked = git("ls-files", "--others", "--exclude-standard").splitlines()
-    return sorted({f for f in tracked + untracked if f})
+    tracked = git("diff", "--name-only", "-z", base).split("\0")
+    return sorted({f for f in tracked + untracked_files() if f})
 
 
 def all_files() -> list[str]:
-    return [f for f in git("ls-files", "-co", "--exclude-standard").splitlines() if f]
+    return [f for f in git("ls-files", "-z", "-co", "--exclude-standard").split("\0") if f]
 
 
 def added_lines(base: str, path: str) -> list[str]:
-    if path in git("ls-files", "--others", "--exclude-standard").splitlines():
+    if path in untracked_files():
         try:
             return (ROOT / path).read_text(encoding=UTF8, errors="ignore").splitlines()
         except (IsADirectoryError, FileNotFoundError):
@@ -2642,6 +2647,12 @@ def check_plan(text: str) -> list[str]:
     missing = [a for a in acs(text) if not re.search(rf"\b{a}\b", plan_refs)]
     if missing:
         p.append(f"ACs not covered by §8.3 steps / §8.4 test strategy: {', '.join(missing)}")
+    try:
+        cmd_files_problem = test_cmd_files_problem(load_config())
+    except (OSError, ValueError, TypeError, AttributeError):  # an unreadable config fails elsewhere, as before
+        cmd_files_problem = None
+    if cmd_files_problem:
+        p.append(cmd_files_problem)
     return p + sweep_plan_problems(text)
 
 
@@ -4138,8 +4149,16 @@ def raised_timeouts() -> list[str]:
 
 def parallel_runner_warning(cfg: dict) -> str | None:
     """A warning when test_cmd's runner runs test files in parallel by default and test_cmd has no
-    `{concurrency}` (BR-10); None when it has one, runs serially, or isn't a known runner."""
-    cmd = cfg.get("test_cmd", DEFAULT_CONFIG["test_cmd"])
+    `{concurrency}` (BR-10); None when it has one, runs serially, or isn't a known runner. A well-formed
+    `test_cmd_files` (#31) is checked the same way, its warning following test_cmd's."""
+    warns = [w for w in (_runner_warning(cfg.get("test_cmd", DEFAULT_CONFIG["test_cmd"]), "test_cmd"),
+                         _runner_warning(cfg.get("test_cmd_files"), "test_cmd_files")
+                         if cfg.get("test_cmd_files") is not None and not test_cmd_files_problem(cfg) else None)
+             if w]
+    return " ".join(warns) or None
+
+
+def _runner_warning(cmd, key: str) -> str | None:
     if not isinstance(cmd, list):
         return None
     items = [str(x) for x in cmd]
@@ -4175,9 +4194,9 @@ def parallel_runner_warning(cfg: dict) -> str | None:
         form = "--maxWorkers={concurrency}"
     else:
         return None
-    return (f"test_cmd runs {runner}, which runs test files in parallel, and has no {CONC}: "
+    return (f"{key} runs {runner}, which runs test files in parallel, and has no {CONC}: "
             f"`lightharness.slots` limits how many suite runs share the machine, not how many test files "
-            f"run at once inside one run. Add `{form}` to test_cmd to cap it.")
+            f"run at once inside one run. Add `{form}` to {key} to cap it.")
 
 
 def print_runner_warning(cfg: dict) -> None:
@@ -4245,16 +4264,41 @@ def cmd_amend_config(args):
     print("✓ Config amended. The plan approval and the red gate still hold; run `verify`.")
 
 
+TEST_CMD_FILES_PROBLEM = ("test_cmd_files must be a list of strings with a \"{files}\" argument, e.g. "
+                         "[\"python3\", \"-m\", \"pytest\", \"-q\", \"{files}\"]")
+
+
+def test_cmd_files_problem(cfg) -> str | None:
+    """Why `test_cmd_files` is malformed, or None when it is absent or well formed (#31). The plan gate
+    checks it, so a typo such as `--files={files}` is caught before approval, and the red gate again."""
+    c = cfg.get("test_cmd_files")
+    if c is None or (isinstance(c, list) and c and all(isinstance(a, str) for a in c) and "{files}" in c):
+        return None
+    return TEST_CMD_FILES_PROBLEM
+
+
 def scoped_cmd(cfg) -> bool:
     """True when the config has `test_cmd_files` (#31): the red gate then runs only the task's test files.
     It must be a list of strings with a `{files}` argument, or the red gate refuses to run."""
-    c = cfg.get("test_cmd_files")
-    if c is None:
-        return False
-    if not (isinstance(c, list) and c and all(isinstance(a, str) for a in c) and "{files}" in c):
-        die("test_cmd_files must be a list of strings with a \"{files}\" argument, e.g. "
-            "[\"python3\", \"-m\", \"pytest\", \"-q\", \"{files}\"]")
-    return True
+    problem = test_cmd_files_problem(cfg)
+    if problem:
+        die(problem)
+    return cfg.get("test_cmd_files") is not None
+
+
+def scoped_run_files(cfg, mine: list[str]) -> tuple[list[str], str | None]:
+    """The task test files the scoped red gate passes to the runner (#31): its code files, not data files
+    such as fixtures. An empty list means the full suite: always without `test_cmd_files` (reason None);
+    with it, when no code file is left or a path still came back quoted by git (a safety net: such a name
+    would be no file to the runner), with the reason to print."""
+    if not scoped_cmd(cfg):
+        return [], None
+    if any(f.startswith('"') for f in mine):
+        return [], "test_cmd_files is set, but a changed path came back quoted by git: running the full suite"
+    files = [f for f in mine if Path(f).suffix.lower() in CODE_EXT]
+    if not files:
+        return [], "test_cmd_files is set, but this task changed no test code files: running the full suite"
+    return files, None
 
 
 def cmd_redgate(args):
@@ -4289,13 +4333,19 @@ def cmd_redgate(args):
     # With test_cmd_files, only this task's test files run (#31): its code files, not data files such as
     # fixtures under tests/. verify still runs the whole suite. Without a recorded baseline the red gate
     # can't tell existing tests from new ones in a changed file, so it runs the whole suite as before.
-    run_files = [f for f in mine if Path(f).suffix.lower() in CODE_EXT] if scoped_cmd(cfg) else []
+    run_files, why = scoped_run_files(cfg, mine)
+    if why:
+        print(why)
     baseline = baseline_tests()
     if run_files and baseline is None:
         print("test_cmd_files is set, but no baseline recorded for this task: running the full suite")
         run_files = []
     scoped = bool(run_files)
     baseline = baseline or set()
+    unpassed = [f for f in mine if f not in run_files] if scoped else []
+    if unpassed:
+        print("Changed test files not passed to the runner (not code files): " + ", ".join(unpassed)
+              + ". Tests that read them get no passes-on-stubs check here; verify runs the full suite.")
     print_runner_warning(cfg)
     rc, out, results = (run_suite(cfg, "redgate", files=run_files, scope="targeted") if scoped
                         else run_suite(cfg, "redgate"))

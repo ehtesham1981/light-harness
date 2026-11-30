@@ -801,3 +801,124 @@ def test_metrics_without_targeted_runs_render_as_before():
         assert n == o, (n, o)
         assert "targeted" not in n
     assert json.dumps(new, sort_keys=True, default=str) == json.dumps(old, sort_keys=True, default=str)
+
+
+# =====================================================================================================
+# Review round 1 (#31): regression tests, written before the fixes
+# =====================================================================================================
+ODD_NAMES = {"non-ascii": "tests/test_tést.py", "space": "tests/test_x y.py"}
+ODD_VACUOUS = '''def test_ac1_vacuous():
+    """AC-1"""
+    assert True
+'''
+ODD_FAILING = '''def test_ac1_odd():
+    """AC-1"""
+    from src.t import triple
+    assert triple(2) == 6
+'''
+
+
+@pytest.mark.parametrize("flavour", ["fake-scoped", "fake-default"])
+@pytest.mark.parametrize("odd", list(ODD_NAMES.values()), ids=list(ODD_NAMES))
+def test_odd_named_task_test_file_gets_the_red_gate(base, tmp_path, flavour, odd):
+    """review round 1, Medium: a task test file whose name git quotes by default (non-ASCII) or that holds a
+    space is one of the task's test files, in both modes. A new test in it that passes on the stubs is
+    refused; once it fails on the stubs the red gate passes, the scoped runner gets the file by its real
+    name, and its ids are in redgate.json `tests`, so verify asks for them by name."""
+    toy = S.task(base, flavour, tmp_path / "t")
+    mod = odd[:-3].replace("/", ".")
+    S.put(toy, {"tests/test_t.py": FAKE_T, odd: ODD_VACUOUS, "src/t.py": PY_STUB})
+    rc, out = toy.h("redgate")
+    assert rc != 0 and "already pass against the stubs" in out and f"{mod}::test_ac1_vacuous" in out, out
+    S.put(toy, {odd: ODD_FAILING})
+    S.clear_runs(toy)
+    toy.ok("redgate")
+    run, = S.runs(toy)
+    want = sorted(["tests/test_t.py", odd]) if flavour == "fake-scoped" else []
+    assert sorted(files_of(run)) == want, run
+    meta = S.gate_file(toy, "redgate.json")
+    assert f"{mod}::test_ac1_odd" in meta["tests"], meta
+    if flavour == "fake-scoped":
+        assert sorted(meta["files"]) == want, meta
+
+
+@pytest.mark.parametrize("mine,want,why", [
+    (["tests/data.json", "tests/test_t.py"], ["tests/test_t.py"], None),
+    (["tests/data.json"], [], "this task changed no test code files: running the full suite"),
+    (['"tests/t\\303\\251st.py"', "tests/test_t.py"], [], "came back quoted by git: running the full suite"),
+], ids=["code-and-data", "data-only", "quoted-path"])
+def test_scoped_run_files(mine, want, why):
+    """review round 1: the files the scoped red gate passes to the runner. Only code files; none (the full
+    suite, with a reason) when the task changed only data files, or when a changed path still comes back
+    quoted by git (the safety net); none and no reason without test_cmd_files."""
+    cfg = {"test_cmd_files": ["python", "-m", "pytest", "{files}"]}
+    files, reason = H.scoped_run_files(cfg, mine)
+    assert files == want
+    assert (reason is None) if why is None else (why in reason), reason
+    assert H.scoped_run_files({}, mine) == ([], None)
+
+
+def test_scoped_red_gate_data_files_only_runs_full_suite(base, tmp_path):
+    """review round 1: when the task's changed test files are all data files, the scoped red gate says so
+    and runs the full suite (suite record scope `full`), which here passes on the stubs and is refused."""
+    toy = S.task(base, "fake-scoped", tmp_path / "t")
+    S.put(toy, {"tests/fixtures/ac1.json": '{"ac": "AC-1", "x": 2, "expect": 6}\n', "src/t.py": PY_STUB})
+    rc, out, err = toy.run_split("redgate")
+    assert "this task changed no test code files: running the full suite" in out + err, (out, err)
+    assert rc != 0 and "tests PASS before implementation" in out + err, (out, err)
+    assert [files_of(r) for r in S.runs(toy)] == [[]], S.runs(toy)
+    assert [r.get("scope") for r in redgate_records(toy)] == ["full"], toy.suite_records()
+
+
+@pytest.mark.parametrize("flavour", ["fake-scoped", "fake-default"])
+def test_red_gate_notes_test_files_not_passed_to_runner(base, tmp_path, flavour):
+    """review round 1: the scoped red gate names the changed test files (test_globs) it didn't pass to the
+    runner, so they got no passes-on-stubs check there; the full-suite red gate prints no such note."""
+    toy = S.task(base, flavour, tmp_path / "t")
+    S.put(toy, {"tests/test_t.py": FAKE_T, "tests/fixtures/data.json": '{"x": 2}\n', "src/t.py": PY_STUB})
+    rc, out, err = toy.run_split("redgate")
+    assert rc == 0, out + err
+    note = [l for l in out.splitlines() if "not passed to the runner" in l]
+    if flavour == "fake-scoped":
+        assert len(note) == 1 and "tests/fixtures/data.json" in note[0], out
+    else:
+        assert note == [], out
+
+
+def test_check_plan_rejects_bad_test_cmd_files(base, tmp_path):
+    """review round 1: `check plan` (and so `approve`) refuses a malformed `test_cmd_files`, e.g. a typo like
+    `--files={files}`, with the red gate's message, and accepts a well-formed one."""
+    toy = S.task(base, "fake-scoped", tmp_path / "t")
+    good = json.loads(toy.config.read_text(encoding="utf-8"))
+    rc, out = toy.h("check", "plan")
+    assert rc == 0, out
+    for name, bad in BAD_FILES_CMDS.items():
+        toy.config.write_text(json.dumps(dict(good, test_cmd_files=bad), indent=2) + "\n", encoding="utf-8")
+        rc, out = toy.h("check", "plan")
+        assert rc != 0 and BAD_FILES_MSG in out, (name, out)
+
+
+def test_check_plan_runner_hint_covers_test_cmd_files(base, tmp_path):
+    """review round 1: the plan check's parallel-runner hint looks at `test_cmd_files` too."""
+    toy = S.task(base, "fake-scoped", tmp_path / "t")
+    good = json.loads(toy.config.read_text(encoding="utf-8"))
+    par = ["python", "-m", "pytest", "-n", "4", "{files}"]
+    toy.config.write_text(json.dumps(dict(good, test_cmd_files=par), indent=2) + "\n", encoding="utf-8")
+    rc, out = toy.h("check", "plan")
+    assert rc == 0 and "test_cmd_files runs pytest" in out, out
+
+
+def test_parallel_runner_warning_covers_test_cmd_files():
+    """review round 1: the parallel-runner warning also checks `test_cmd_files`; the `test_cmd` warning is
+    unchanged when `test_cmd_files` is fine or absent, and a malformed `test_cmd_files` adds nothing."""
+    serial = ["python", "-m", "pytest", "-q"]
+    par = ["python", "-m", "pytest", "-n", "4", "-q"]
+    w = H.parallel_runner_warning({"test_cmd": serial, "test_cmd_files": par + ["{files}"]})
+    assert w and w.startswith("test_cmd_files runs pytest") and "to test_cmd_files to cap it" in w, w
+    assert H.parallel_runner_warning({"test_cmd": serial, "test_cmd_files": serial + ["{files}"]}) is None
+    base_w = H.parallel_runner_warning({"test_cmd": par})
+    assert base_w.startswith("test_cmd runs pytest")
+    assert H.parallel_runner_warning({"test_cmd": par, "test_cmd_files": serial + ["{files}"]}) == base_w
+    both = H.parallel_runner_warning({"test_cmd": par, "test_cmd_files": par + ["{files}"]})
+    assert both.startswith(base_w) and "test_cmd_files" in both[len(base_w):], both
+    assert H.parallel_runner_warning({"test_cmd": serial, "test_cmd_files": "x"}) is None
