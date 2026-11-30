@@ -112,6 +112,7 @@ with open(out_path, "w", encoding="utf-8") as f:
 '''
 
 
+@pytest.mark.sweep  # slow: runs with `pytest -m sweep` (README, Contributing)
 def test_br11_reuse_key_sweep(snaps, tmp_path, tmp_path_factory):
     """AC-7 BR-11 [sweep]: full cross product of temp root {the default test root, a path with spaces, a
     non-ASCII path} x lightharness.slots {unset, 1, 2, 4, "abc"} x os.cpu_count() {1, 8, 24} x slot wait

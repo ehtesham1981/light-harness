@@ -699,6 +699,7 @@ def _sweep_cells(lab: Lab) -> list:
     ]
 
 
+@pytest.mark.sweep  # slow: runs with `pytest -m sweep` (README, Contributing)
 def test_br3_sweep_every_key_part_change_forces_run(lab):
     """BR-3 [sweep] AC-2 BR-1 BR-2: every (key part x change kind) cell, chained from one stored pass to the
     next: the status line is `stale` naming the part with the previous stored key, the next verify runs the

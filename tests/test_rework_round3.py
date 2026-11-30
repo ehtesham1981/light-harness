@@ -645,6 +645,7 @@ def b14_expected(hs, hstate, sp, ss) -> tuple:
     return alive, kill
 
 
+@pytest.mark.sweep  # slow: runs with `pytest -m sweep` (README, Contributing)
 def test_br14_otherwise_sweep(hroot, monkeypatch, capsys):
     """AC-10 AC-2 BR-14 [sweep] BR-2 RV-15: full cross product through the real _take_lock of holder start
     form {matching str, padded str, "", missing, list, dict, true, int, float} x holder state {alive, dead,

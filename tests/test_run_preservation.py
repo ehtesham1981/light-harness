@@ -24,6 +24,8 @@ import re
 import sys
 from pathlib import Path
 
+import pytest
+
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import lh_toy as T  # noqa: E402
@@ -61,6 +63,7 @@ def _without_issue39_changes(rec: dict) -> dict:
     return dict(rec, blocks=blocks, suite=suite)
 
 
+@pytest.mark.sweep  # slow: runs with `pytest -m sweep` (README, Contributing)
 def test_br7_run_tests_sweep(tmp_path):
     """AC-4 EX-4 BR-7 [sweep]: run_tests level, full cross product of 13 test_cmd shapes (pytest, node --test,
     py, sh -c wrapper, npx jest, braces {x} / {} / {path} / {concurrency_x}, near misses of the placeholder,

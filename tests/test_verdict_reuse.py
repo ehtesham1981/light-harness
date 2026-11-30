@@ -604,6 +604,7 @@ def _run_cell(setup: tuple, dest: Path, stored: str, anchor: str, fresh: bool) -
     return {"got": got, "out": r["out"]}
 
 
+@pytest.mark.sweep  # slow: runs with `pytest -m sweep` (README, Contributing)
 def test_br6_sweep_verdict_reuse_iff_key_unchanged(template, tmp_path):
     """AC-2 AC-1 AC-8 BR-6 [sweep] BR-1 BR-2: full cross product, 3 stored states x 10 key changes x 2 trail
     anchors x 2 `--fresh` = 120 end-to-end `verdict pass` runs. Oracle, computed independently: reuse iff a

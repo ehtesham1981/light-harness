@@ -73,6 +73,7 @@ def without_suite_output(block: str) -> str:
     return SUITE_OUTPUT.sub("<suite output>", block)
 
 
+@pytest.mark.sweep  # slow: runs with `pytest -m sweep` (README, Contributing)
 def test_br7_sweep_fresh_verdict_matches_base(template, tmp_path):
     """AC-3 BR-7 [sweep] BR-2 BR-5: 2 trees x 2 suite outcomes x 3 probe states = 12 cells; per cell the current
     `verdict pass --fresh` matches the base commit's `verdict pass` in suite runs, probe runs, exit code,

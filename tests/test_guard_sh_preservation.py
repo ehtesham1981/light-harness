@@ -12,6 +12,8 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
+
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
@@ -126,6 +128,7 @@ def br1_expected(sc: dict, base: tuple, at: dict) -> set:
     return {base}
 
 
+@pytest.mark.sweep  # slow: runs with `pytest -m sweep` (README, Contributing)
 def test_ac1_br1_sweep_matches_base(tmp_path_factory):
     """AC-1 BR-1 [sweep]: every BR-1 scenario keeps its base-commit outcome through the new guard.sh: exit code,
     decision JSON, stderr and the normalised `guard` telemetry event. The space: (1) tool {Read, Edit, Write,
@@ -139,11 +142,22 @@ def test_ac1_br1_sweep_matches_base(tmp_path_factory):
     {Claude Code, spaced}. Every scenario runs with a usable record; parts (1) and compact (3) run again with no
     record (the fallback search). Allowed changes: EX-7 (blocked as `telemetry-settings`) and Q-6 (a base crash
     may exit 0). Both directions are reported."""
+    br1_check(tmp_path_factory)
+
+
+def test_ac1_br1_sample_matches_base(tmp_path_factory):
+    """AC-1 BR-1: the fast regression cases kept in the default suite: every 61st run of the BR-1 sweep (both
+    record modes, every part) keeps its base-commit outcome. The full sweep runs with `pytest -m sweep`."""
+    br1_check(tmp_path_factory, stride=61)
+
+
+def br1_check(tmp_path_factory, stride: int = 1):
     scs, at = br1_golden()
     pool = make_pool(tmp_path_factory, "br1pool")
     jobs = [(i, "record") for i in range(len(scs))]
     jobs += [(i, "none") for i, sc in enumerate(scs)
              if sc["part"] == "files" or (sc["part"] == "bash" and sc["shape"] == "cc")]
+    jobs = jobs[::stride]
 
     def run(fx, job):
         i, mode = job
@@ -375,6 +389,7 @@ def br2_expected(tool, target, state, path, gkey, at) -> tuple:
     return {br2_view(BLOCKED_NO_PY, events)}, events
 
 
+@pytest.mark.sweep  # slow: runs with `pytest -m sweep` (README, Contributing)
 def test_ac2_br2_sweep_fail_closed(tmp_path_factory):
     """AC-2 BR-2 [sweep] EX-6 EX-8: the guard fails closed. Full cross product: tool {Read, Edit, Bash, Glob} x
     target {ordinary file in a task, `.env` in a task, a repo with no task, a folder outside any repo} x
@@ -388,12 +403,26 @@ def test_ac2_br2_sweep_fail_closed(tmp_path_factory):
     output and no interpreter started; otherwise the BR-1 golden outcome, compared on exit code, stdout and
     normalised stderr (so a failing record never adds stdout or stderr), with events as a set. Allowed change
     (Q-5): an ordinary Read with an unchanged executable record that can't start (the stubs) may exit 0."""
+    br2_check(tmp_path_factory)
+
+
+def test_ac2_br2_sample_fail_closed(tmp_path_factory):
+    """AC-2 BR-2 EX-6 EX-8: the fast regression cases kept in the default suite: every interpreter state with a
+    Read of an ordinary task file and with an Edit of `.env`, each with python3 3.9+ and with no Python on PATH.
+    The full cross product runs with `pytest -m sweep`."""
+    br2_check(tmp_path_factory, sample=True)
+
+
+def br2_check(tmp_path_factory, sample: bool = False):
     _, at = br1_golden()
     pool = make_pool(tmp_path_factory, "br2pool")
     jobs = [(tool, target, state, path) for tool in BR2_TOOLS for target in BR2_TARGETS for state in BR2_STATES
             for path in BR2_PATHS]
     assert len(BR2_STATES) == (16 if G.PLATFORM == "posix" else 13)
     assert len(jobs) == (768 if G.PLATFORM == "posix" else 624)
+    if sample:
+        jobs = [j for j in jobs if (j[0], j[1]) in (("Read", BR2_TARGETS[0]), ("Edit", BR2_TARGETS[1]))
+                and j[3] in ("py39", "none")]
 
     def run(fx, job):
         tool, target, state, path = job
@@ -433,6 +462,7 @@ def test_ac2_br2_sweep_fail_closed(tmp_path_factory):
 
 # --- AC-4 / BR-4 -----------------------------------------------------------------------------------------
 
+@pytest.mark.sweep  # slow: runs with `pytest -m sweep` (README, Contributing)
 def test_ac4_br4_sweep_fast_path_is_safe(tmp_path_factory):
     """AC-4 BR-4 [sweep]: the shell's Read fast path decides only inputs the base hook_guard.py allows silently.
     3,000 hook stdins from random.Random(24) over the BR-4 input space (key order, whitespace, escapes `\\\\`
@@ -445,10 +475,22 @@ def test_ac4_br4_sweep_fast_path_is_safe(tmp_path_factory):
     fast path taken => base exit 0, no stdout, no event. Every input: outcome = base, except Q-6 (a base crash
     may exit 0; raw NUL input may now be judged, which may only block or ask, and bash's "ignored null byte"
     warning on stderr is ignored)."""
+    br4_check(tmp_path_factory)
+
+
+def test_ac4_br4_sample_fast_path_is_safe(tmp_path_factory):
+    """AC-4 BR-4: the fast regression cases kept in the default suite: every 50th of the sweep's 3,000 inputs
+    keeps its base outcome, and the fast path is taken only for inputs the base allowed silently. The full
+    sweep runs with `pytest -m sweep`."""
+    br4_check(tmp_path_factory, stride=50)
+
+
+def br4_check(tmp_path_factory, stride: int = 1):
     t = table()
     specs = G.scenarios_shapes()
     assert t["br4"]["count"] == len(specs) == len(t["br4"]["outcomes"]) == G.N_BR4
     assert t["br4"]["sha256"] == G.sha256(specs)
+    specs = specs[::stride]
     pool = make_pool(tmp_path_factory, "br4pool")
 
     def run(fx, spec):
@@ -486,4 +528,4 @@ def test_ac4_br4_sweep_fast_path_is_safe(tmp_path_factory):
     assert not unsafe, f"{len(unsafe)} fast-path allows of inputs the base didn't allow silently; first 10:\n" + \
         "\n".join(unsafe[:10])
     assert not diffs, f"{len(diffs)} of {len(specs)} inputs differ from base; first 10:\n" + "\n".join(diffs[:10])
-    assert taken >= 100, f"the fast path was taken for only {taken} inputs: the sweep doesn't exercise it"
+    assert taken >= 100 // stride, f"the fast path was taken for only {taken} inputs: the sweep doesn't exercise it"

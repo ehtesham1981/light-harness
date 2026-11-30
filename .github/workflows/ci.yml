@@ -29,6 +29,20 @@ jobs:
       - name: Run pytest modules
         run: python -m pytest -q tests
 
+  sweeps:
+    name: Generated sweeps (pytest -m sweep)
+    # The slow sweeps are left out of the default pytest run (pytest.ini); one OS and Python is enough for
+    # them: they compare with base outcomes and goldens, not with a Python version.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --quiet pytest
+      - name: Run the sweeps
+        run: python -m pytest -q -m sweep tests
+
   validate:
     name: Validate plugin + marketplace manifests
     runs-on: ubuntu-latest
