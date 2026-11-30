@@ -528,4 +528,8 @@ def br4_check(tmp_path_factory, stride: int = 1):
     assert not unsafe, f"{len(unsafe)} fast-path allows of inputs the base didn't allow silently; first 10:\n" + \
         "\n".join(unsafe[:10])
     assert not diffs, f"{len(diffs)} of {len(specs)} inputs differ from base; first 10:\n" + "\n".join(diffs[:10])
-    assert taken >= 100 // stride, f"the fast path was taken for only {taken} inputs: the sweep doesn't exercise it"
+    # the full sweep: at least 100 of 3,000. The sample (every 50th input) has 45 inputs the base allowed
+    # silently, and the fast path took 19 of them when this was written: require a third of those 45.
+    silent = sum(decode(t, t["br4"]["outcomes"][spec["i"]]) == SILENT for spec in specs)
+    floor = 100 if stride == 1 else silent // 3
+    assert taken >= floor, f"the fast path was taken for only {taken} inputs (floor {floor}): the sweep doesn't exercise it"

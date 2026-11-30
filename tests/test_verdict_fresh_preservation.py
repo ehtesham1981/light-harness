@@ -80,9 +80,20 @@ def test_br7_sweep_fresh_verdict_matches_base(template, tmp_path):
     status, refusal message, the normalised §10.4 and §11.4 blocks, the status-log entry, the new audit-trail
     subjects, baseline.json and the suite events (gate, cache, result), apart from the allowed changes; the
     BR-8 anchor commits are exactly one per passing cell with a changed tree and none elsewhere."""
+    br7_check(template, tmp_path, VS.cells())
+
+
+def test_br7_sample_fresh_verdict_matches_base(template, tmp_path):
+    """AC-3 BR-7 BR-2 BR-5: the fast regression cases kept in the default suite: two of the twelve cells (a
+    changed tree whose suite and probe pass, and an unchanged tree whose suite fails) match the base commit's
+    `verdict pass` as in the sweep. The full sweep runs with `pytest -m sweep`."""
+    br7_check(template, tmp_path, [{"tree": "changed", "suite": "pass", "probes": "passing"},
+                                   {"tree": "unchanged", "suite": "fail", "probes": "none"}])
+
+
+def br7_check(template, tmp_path, cells):
     golden = json.loads(GOLDEN.read_text(encoding="utf-8"))["cells"]
-    cells = VS.cells()
-    assert sorted(golden) == sorted(VS.name(c) for c in cells) and len(cells) == 12
+    assert sorted(golden) == sorted(VS.name(c) for c in VS.cells()) and len(VS.cells()) == 12
     with ThreadPoolExecutor(max_workers=WORKERS) as ex:
         futures = [ex.submit(_run, template, tmp_path / f"cell{i}", c) for i, c in enumerate(cells)]
         observed = [f.result() for f in futures]
