@@ -13,7 +13,7 @@ The harness keeps nothing in the work repo. Its contract and config sit in the t
 | `/light-harness:task-init` | Initialize | ≥1 example and ≥1 testable AC recorded |
 | `/light-harness:task-plan` | Plan | explorer fills §7–§8; **human approves** with `light-harness approve` |
 | `/light-harness:task-implement` | Build | red gate (tests fail on stubs) → implement → `light-harness verify` passes |
-| `/light-harness:task-review` | Review → Done / Rework | reviewer verdict; PASS impossible with open Critical/High/Medium issues |
+| `/light-harness:task-review` | Review → Done / Rework | reviewer verdict; PASS impossible with open Critical/High/Medium issues (a Follow-up, allowed from review round 3, doesn't block) |
 
 Check where you are at any time with `light-harness status --task <name>`. If `light-harness` isn't on PATH, run it as `sh "<plugin root>/bin/light-harness"`; the skills give the full path.
 

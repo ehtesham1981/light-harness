@@ -50,6 +50,30 @@ PRE_APPROVAL = ("Draft", "Initialize", "Plan")
 OWNED_RE = re.compile(r"harness:(" + "|".join(map(re.escape, H.OWNED_BLOCKS)) + r")\b|^Status:", re.M)
 
 
+REVIEW_AGENTS = {"light-harness:reviewer": "reviewer", "reviewer": "reviewer",
+                 "light-harness:sweeper": "sweeper", "sweeper": "sweeper"}
+WRITE_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
+
+
+def review_agent(agent_type) -> "str | None":  # quoted: this module runs on Python 3.9
+    """'reviewer' | 'sweeper' for those agents' calls, else None. Any other value (missing, another
+    agent, another spelling) keeps the guard exactly as it is for everyone else."""
+    return REVIEW_AGENTS.get(agent_type) if isinstance(agent_type, str) else None
+
+
+def review_agent_rules(role: str, p: Path) -> None:
+    """Block a reviewer or sweeper write outside its allowed files (#22): the reviewer edits only a task's
+    contract (whose own rules then still apply); the sweeper writes nothing inside a Light Harness repo
+    (its scratch folder is outside, where the guard isn't active)."""
+    if role == "reviewer" and p.name == "contract.md" and p.parent.name == H.LIVE:
+        return
+    if role == "reviewer":
+        block("the reviewer edits only the task's contract (.light-harness/contract.md, §11). Keep sweep scripts "
+              "and notes in a temp folder outside the repository.", "review-write")
+    block("the sweeper writes only its own scripts and report, in a temp folder outside the repository.",
+          "review-write")
+
+
 CTX: dict = {}  # this tool call: common dir, task, session, tool, agent type (for telemetry)
 
 
@@ -481,6 +505,9 @@ def main():
         if n == ".env" or (n.startswith(".env.") and n.split(".")[-1] not in ("example", "sample", "template")):
             block(f"{n} holds secrets and isn't read during a task; ask the human for what you need.", "env-file")
         sys.exit(0)
+    role = review_agent(CTX.get("agent_type"))
+    if role and tool in WRITE_TOOLS:
+        review_agent_rules(role, p)
     edit_rules(tool, ti, p, common)
 
 

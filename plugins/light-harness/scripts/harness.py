@@ -709,7 +709,11 @@ _BULLET = re.compile(r"^([ \t]*)(?:[-*+]|\d+[.)])\s+(.*)$")
 _EMPH = r"(?:\*\*|__|\*|_|`)?"
 _RULE_ID = re.compile(rf"{_EMPH}(BR-\d+){_EMPH}\s*(.*)$")
 _TAG = re.compile(rf"{_EMPH}([\[(])([^\])\n]*)[\])]{_EMPH}\s*")
-_FIELD = re.compile(r"(input space|oracle|unacceptable failure(?: direction)?|allowed changes?)\s*:\s*(.*)", re.I)
+_FIELD = re.compile(r"(input space|oracle|unacceptable failure(?: direction)?|allowed changes?|fail[- ]?safe)\s*:\s*(.*)",
+                    re.I)
+# The `critical` modifier on a tagged rule (#22): the kind and `critical`, comma-separated, either order.
+SPACE_KIND_WORDS = ("invariant", "preservation")
+_CRITICAL_TAG = re.compile(r"(?:critical\s*,\s*([a-z]+)|([a-z]+)\s*,\s*critical)")
 _HINT = re.compile(r"\b(every|for all|all inputs|any input|unchanged|keeps? (?:their|its|the same) "
                    r"(?:outcomes?|results?|output|behaviou?r)|existing (?:outcomes?|behaviou?r|results?)|"
                    r"regardless of|never (?:lets?|allows?))\b", re.I)
@@ -726,6 +730,9 @@ def _tag_kind(bracket: str, raw: str, before_sep: bool):
     word = raw.strip().strip("*_` ").lower()
     if word in RULE_KINDS:
         return RULE_KINDS[word]
+    m = _CRITICAL_TAG.fullmatch(word)  # `[Invariant, critical]` / `[critical, Preservation]` (#22)
+    if m and (m.group(1) or m.group(2)) in SPACE_KIND_WORDS:
+        return RULE_KINDS[m.group(1) or m.group(2)]
     if re.search(r"invariant|preserv", word) or (before_sep and bracket == "[" and re.fullmatch(r"[A-Za-z-]+", word)):
         return raw.strip()
     return None
@@ -766,7 +773,10 @@ def _parse_rules(text: str | None):
             br, kind, rest = head
             if br in specs:
                 probs.append(f"{br} is defined twice in §2; give each rule its own id")
-            cur, cur_ind = {"kind": kind, "text": rest, "fields": {}}, _indent(m.group(1))
+            after_id = _RULE_ID.match(m.group(2).strip()).group(2)
+            tag = _TAG.match(after_id) or _TAG.match(re.sub(r"^[:\-–—]\s*", "", after_id))
+            critical = bool(tag and kind in SPACE_KINDS and _CRITICAL_TAG.fullmatch(tag.group(2).strip().strip("*_` ").lower()))
+            cur, cur_ind = {"kind": kind, "text": rest, "fields": {}, "critical": critical}, _indent(m.group(1))
             specs[br] = cur
             if kind == "Example" and re.search(r"\bBR-\d+", line) and (
                     _KIND_WORD.search(line.split(":", 1)[0]) or _KIND_WRAPPED.search(line)):
@@ -778,7 +788,7 @@ def _parse_rules(text: str | None):
             # a field's value may be just ids ("Allowed changes: EX-3, EX-4"), unlike filled()'s content
             if re.sub(r"<[^>]*>", "", f.group(2)).strip(" \t-|*:`_()[],→>"):
                 key = f.group(1).lower()
-                key = next(k for k in RULE_FIELDS if key.startswith(k.split()[0]))
+                key = "fail-safe" if key.startswith("fail") else next(k for k in RULE_FIELDS if key.startswith(k.split()[0]))
                 cur["fields"][key] = f.group(2).strip()
             continue
         if re.search(r"\bBR-\d+", line) and (_KIND_WORD.search(line.split(":", 1)[0]) or _KIND_WRAPPED.search(line)):
@@ -2653,7 +2663,241 @@ def check_plan(text: str) -> list[str]:
         cmd_files_problem = None
     if cmd_files_problem:
         p.append(cmd_files_problem)
-    return p + sweep_plan_problems(text)
+    return p + sweep_plan_problems(text) + level_problems(text) + small_plan_problems(text) + failsafe_problems(text)
+
+
+# --- task levels, review rounds and the review tree (#22) ----------------------
+LEVELS = ("small", "standard", "critical")
+SMALL_QUESTION_CAP = 5
+SMALL_SAMPLE_CAP = 200
+GOLDEN_LIMIT = 200 * 1024          # bytes
+FOLLOW_UP_ROUND = 3
+REVIEW_TREE = "review-tree.json"   # file in the `harness: review-requested` audit-trail commit
+
+
+_LEVEL_LINE = re.compile(r"^\s*(?:\*\*|__)?Level\s*:\s*(?:\*\*|__)?\s*(.*)$", re.I | re.M)
+
+
+def _level_value(text: str | None) -> str | None:
+    """The Level value as written in §1 (its first word), or None when there's no line or only the
+    template's <placeholder>."""
+    m = _LEVEL_LINE.search(block("goal", text))
+    if not m:
+        return None
+    v = re.sub(r"<[^>]*>", "", m.group(1)).strip()
+    v = re.split(r"\s+[—–-]\s+|\s+|[—–]", v, maxsplit=1)[0].strip("*_`.,;:")
+    return v or None
+
+
+def task_level(text: str | None = None) -> str:
+    """'small' | 'standard' | 'critical' from §1's `**Level:**` line. No line, the placeholder or an
+    unknown value -> 'standard'."""
+    v = (_level_value(text) or "").lower()
+    return v if v in LEVELS else "standard"
+
+
+def level_problems(text: str) -> list[str]:
+    """[] unless the Level value is filled and not one of LEVELS."""
+    v = _level_value(text)
+    if v is None or v.lower() in LEVELS:
+        return []
+    return [f"§1 Level is '{v}'; use small, standard or critical"]
+
+
+def _section6(text: str | None) -> str:
+    plan = block("plan", text)
+    m = re.search(r"^##\s*6\b[^\n]*\n(.*?)(?=^##\s*7\b|\Z)", plan, re.S | re.M)
+    return m.group(1) if m else ""
+
+
+def open_questions(text: str | None = None) -> list[str]:
+    """Top-level filled bullets in §6, in order."""
+    out = []
+    for line in _section6(text).splitlines():
+        m = _BULLET.match(line)
+        if m and not m.group(1) and filled(re.sub(r"[—–]", "", m.group(2))):  # `<question> — <answer>` is empty
+            out.append(m.group(2).strip())
+    return out
+
+
+_SEED = re.compile(r"\bseed\s*:[ \t]*[^\s<]", re.I)
+_SAMPLE = re.compile(r"\bsample\s*:[ \t]*([^\s<]*)", re.I)
+
+
+def _sample_issue(entry: str) -> str | None:
+    """What is wrong with a small task's sweep entry, or None."""
+    seed = _SEED.search(entry)
+    sm = _SAMPLE.search(entry)
+    raw = sm.group(1).rstrip(",;.") if sm else ""
+    if not seed and not raw:
+        return "it has no `seed:` and no `sample:`"
+    if not raw:
+        return "it has no `sample:`"
+    if not re.fullmatch(r"\d[\d,_]*", raw):
+        return f"its `sample:` isn't a number: {raw}"
+    if int(re.sub(r"[,_]", "", raw)) > SMALL_SAMPLE_CAP:
+        return f"it says sample: {raw}"
+    if not seed:
+        return "it has no `seed:`"
+    return None
+
+
+def small_plan_problems(text: str) -> list[str]:
+    """The small-task caps on §6 questions and §8.4 sweep entries ([] unless the level is small)."""
+    if task_level(text) != "small":
+        return []
+    p = []
+    n = len(open_questions(text))
+    if n > SMALL_QUESTION_CAP:
+        p.append(f"§6 has {n} open questions; a small task allows {SMALL_QUESTION_CAP}. Decide the rest and list "
+                 "them under Assumptions in §7.1.")
+    for br, s in rule_specs(text).items():
+        if s["kind"] not in SPACE_KINDS or s.get("critical"):
+            continue
+        for entry in sweep_entries(text, br):
+            issue = _sample_issue(entry)
+            if issue:
+                p.append(f"{br}: on a small task its §8.4 [sweep] entry needs a fixed `seed:` and a `sample:` of at "
+                         f"most {SMALL_SAMPLE_CAP} cases ({issue}); tag the rule `[Invariant, critical]` or "
+                         "`[Preservation, critical]` to sweep it in full")
+                break
+    return p
+
+
+_SKIP_TYPE = re.compile(r"skip|reus|cach|\bnot\s+(?:re-?)?run|\bisn'?t\s+(?:re-?)?run|\bnever\s+(?:re-?)?runs?\b|"
+                        r"bypass|omit|\bstale\b", re.I)
+
+
+def failsafe_problems(text: str) -> list[str]:
+    """[Invariant] rules whose Unacceptable failure is a skip, reuse, cache or not-run, without `Fail-safe:`."""
+    return [f"{br} [Invariant]: its Unacceptable failure is something skipped, reused, cached or not run, so it "
+            "needs a `Fail-safe:` sub-bullet (on doubt or any error, do the full work)"
+            for br, s in rule_specs(text).items()
+            if s["kind"] == "Invariant" and _SKIP_TYPE.search(s["fields"].get("unacceptable failure", ""))
+            and "fail-safe" not in s["fields"]]
+
+
+def oversized_test_files(files: list[str], root: Path | None = None) -> list[tuple[str, int]]:
+    """(path, bytes) for each existing file larger than GOLDEN_LIMIT, in order."""
+    root = root if root is not None else ROOT
+    out = []
+    for f in files:
+        p = root / f
+        try:
+            if p.is_file() and (n := p.stat().st_size) > GOLDEN_LIMIT:
+                out.append((f, n))
+        except OSError:
+            continue
+    return out
+
+
+def human_size(n: int) -> str:
+    """`1.65 MB` / `340 KB` (base 1024)."""
+    return f"{n / 1024 / 1024:.2f} MB" if n >= 1024 * 1024 else f"{round(n / 1024)} KB"
+
+
+def review_round(text: str | None = None) -> int:
+    """1 + the number of status-log lines containing '→ Rework'."""
+    return 1 + sum("→ Rework" in line for line in block("status-log", text).splitlines())
+
+
+_DIRECTION = re.compile(r"\bdirection\s*:\s*(more work|wrong result)\b", re.I)
+
+
+def issue_direction(row: dict) -> str | None:
+    """'more work' | 'wrong result' | None, from any cell of an issues row."""
+    for cell in row.values():
+        m = _DIRECTION.search(str(cell))
+        if m:
+            return m.group(1).lower()
+    return None
+
+
+def is_follow_up(status: str) -> bool:
+    return re.sub(r"[\s_-]+", "-", status.strip().lower()) == "follow-up"
+
+
+def follow_ups(rows: list[dict]) -> list[dict]:
+    """The issues rows whose status is Follow-up."""
+    return [r for r in rows if is_follow_up(r.get("status", ""))]
+
+
+def gh_issue_command(slug: str, round_: int, row: dict) -> str:
+    """`gh issue create --title <q> --body <q>` with shlex-quoted title and body."""
+    desc = row.get("description", "")
+    title = f"[{slug}] {row.get('id', '')}: {row.get('area', '')}: {desc[:60]}"
+    body = (f"{desc} — Severity: {row.get('severity', '')}; Direction: {issue_direction(row) or '-'}; "
+            f"Ref: {row.get('ref', '')}. Follow-up from light-harness task {slug}, review round {round_}.")
+    return f"gh issue create --title {shlex.quote(title)} --body {shlex.quote(body)}"
+
+
+def _flat_raw_tree(entries: list, prefix: str = "") -> dict:
+    """raw_tree() as {on-disk path: [raw blob id, exec bit]}; an embedded repo, link or uninitialised
+    submodule is one entry holding a hash of everything under it. Test-tool cache folders are left out."""
+    out = {}
+    for e in entries:
+        if not isinstance(e, list) or not e or not isinstance(e[0], str):
+            # raw_tree's "unreadable" marker: no record can vouch for this tree (verdict uses the git tree)
+            raise ValueError(f"the worktree can't be read as it is on disk ({e!r})")
+        if len(e) == 4 and isinstance(e[2], str) and not isinstance(e[3], list):
+            path, val = prefix + e[1], [e[2], e[3]]
+        else:
+            path = prefix + e[0]
+            val = [hashlib.sha256(json.dumps(e[1:], sort_keys=True, default=str).encode(UTF8)).hexdigest(), None]
+        if any(part in CACHE_DIRS for part in path.split("/")):
+            continue
+        out[path] = val
+    return out
+
+
+def review_tree_record() -> str:
+    """JSON {"files": {path: [raw blob id, exec bit]}} of the worktree, for the review-requested record."""
+    return json.dumps({"files": _flat_raw_tree(raw_tree(ROOT))}, sort_keys=True)
+
+
+def review_tree_changes() -> tuple[list[str], str]:
+    """(sorted changed paths since Review began, how compared: 'raw' | 'git tree' | 'error').
+    The raw record catches line endings, the exec bit and case-only renames, which git's own tree hides.
+    A Review entered without a readable record (an older harness, a failed write) is compared by git tree.
+    Any other error is reported as a change, so a pass is refused rather than let through."""
+    try:
+        row = latest("harness: review-requested")
+        if not row:
+            return ["<tree could not be read: no record of entering Review>"], "error"
+        try:
+            old = json.loads(state_file(row[1], REVIEW_TREE) or "null")["files"]
+            if not isinstance(old, dict):
+                raise ValueError("not a file map")
+        except (ValueError, TypeError, KeyError):
+            then = git("rev-parse", f"{snap_of(row[1])}^{{tree}}").strip()
+            now_tree = worktree_tree()
+            names = git("diff-tree", "-r", "--name-only", "--no-renames", then, now_tree).splitlines()
+            return sorted({n for n in names if n and not any(p in CACHE_DIRS for p in n.split("/"))}), "git tree"
+        new = _flat_raw_tree(raw_tree(ROOT))
+        return sorted(k for k in set(old) | set(new) if old.get(k) != new.get(k)), "raw"
+    except Exception as e:  # noqa: BLE001 (fail-safe: an error refuses the pass)
+        return [f"<tree could not be read: {e}>"], "error"
+
+
+def task_levels(slugs) -> dict:
+    """{slug: {"level": str, "questions": int | None}} for `metrics`, from the live contract of a task in
+    progress, else the newest contract in its audit trail. A contract that can't be read counts as
+    standard with questions None (shown as `-`)."""
+    try:
+        live = {s: p / LIVE / "contract.md" for s, p in tasks_in_progress()}
+    except Exception:  # noqa: BLE001
+        live = {}
+    out = {}
+    for slug in slugs:
+        try:
+            p = live.get(slug)
+            text = p.read_text(encoding=UTF8) if p and p.is_file() else state_file(REF_TASKS + slug, "contract.md")
+            if not text.strip():
+                raise ValueError("no contract")
+            out[slug] = {"level": task_level(text), "questions": len(open_questions(text))}
+        except Exception:  # noqa: BLE001
+            out[slug] = {"level": "standard", "questions": None}
+    return out
 
 
 def approval_state(text: str | None = None):
@@ -3331,6 +3575,11 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
                      "in this task's tests")
     if swept and not missing_sweeps(text, alltests):
         info.append(f"Traceability: {', '.join(swept)} swept by [sweep]-tagged tests")
+    if task_level(text) == "small":  # #22: no multi-megabyte goldens on a small task
+        for f, n in oversized_test_files(task_test_files(cfg)):
+            fails.append(f"Golden size: {f} is {human_size(n)} ({n:,} bytes); a small task allows test files up to "
+                         f"{GOLDEN_LIMIT // 1024} KB. Generate the expected results from a small fixture set or from "
+                         "`light-harness baseline` instead.")
 
     # 6. over-fit: a rework regression test whose inputs all come from its issue's text
     warns += overfit_warnings(issue_rows(text), texts)
@@ -3858,11 +4107,12 @@ def cmd_status(args):
         cache = reuse_report(load_config())
     except Exception as e:  # status must never fail on this line
         cache = f"unknown ({e})"
-    print(f"Status:    {st}\nPlan hash: {plan_hash(text)}\nApproval:  {'✓ ' if ok else '✗ '}{msg}\n"
+    print(f"Status:    {st}\nLevel:     {task_level(text)}\nPlan hash: {plan_hash(text)}\nApproval:  {'✓ ' if ok else '✗ '}{msg}\n"
           f"Red gate:  {'✓ ' if rg_ok else '✗ '}{rg_msg}\n"
           + (f"Config:    {amended[2].removeprefix('harness: ')}\n" if amended else "")
           + f"Verify:    {cache}\n"
-          f"ACs:       {', '.join(acs(text)) or 'none'}\n"
+          + (f"Review:    round {review_round(text)}\n" if st in ("Build", "Review", "Rework", "Done") else "")
+          + f"ACs:       {', '.join(acs(text)) or 'none'}\n"
           + (f"Sweeps:    {', '.join(swept)} (each needs an independent sweep; up to "
              f"{parallel_limit(load_config())} sweepers at once)\n" if swept else "")
           + f"Contract:  {CONTRACT}\nNext:      {nxt}")
@@ -3916,7 +4166,13 @@ def cmd_set_status(args):
     if target == "Review":
         # the issues table as the implementer hands it back (issues set to Fixed), so a reviewer's
         # reopening of a Fixed issue is visible to `metrics` (same class reopened)
-        record("harness: review-requested")
+        # and the worktree as it is on disk, so `verdict pass` can tell if the review changed the work (#22);
+        # if it can't be read, any older record is dropped and verdict falls back to the git tree
+        try:
+            tree_rec = review_tree_record()
+        except Exception:  # noqa: BLE001
+            tree_rec = None
+        record("harness: review-requested", {REVIEW_TREE: tree_rec})
     print(f"✓ Status: {cur} → {target}")
 
 
@@ -3929,7 +4185,7 @@ def cmd_approve(args):
     if probs:
         die("plan is incomplete:\n  - " + "\n  - ".join(probs))
     h = plan_hash(text)
-    print(f"Plan hash {h}\nScope: {', '.join(scope_globs(text))}\n"
+    print(f"Plan hash {h}\nLevel: {task_level(text)}\nScope: {', '.join(scope_globs(text))}\n"
           f"Steps: {len(list_items('steps', text))}  Risks: {len(table_rows('risks', text))}  "
           f"ACs: {', '.join(acs(text))}\n")
     mach = approved_machinery(text)
@@ -4422,17 +4678,30 @@ def cmd_verdict(args):
     if get_status(text) != "Review":
         die(f"status is {get_status(text)}; verdicts are recorded in Review")
     rows = table_rows("issues", text)
-    unresolved, blocking, illegal = [], [], []
+    round_ = review_round(text)
+    unresolved, blocking, illegal, fus = [], [], [], []
     for r in rows:
         r += [""] * (6 - len(r))
         iid, sev, st = r[0], r[1].lower(), r[2].lower()
+        fu = is_follow_up(st)
         if sev not in ("critical", "high", "medium", "low"):
             illegal.append(f"{iid}: unknown severity '{r[1]}'")
-        if st not in ("open", "fixed", "resolved", "won't fix", "wont fix"):
+        if st not in ("open", "fixed", "resolved", "won't fix", "wont fix") and not fu:
             illegal.append(f"{iid}: unknown status '{r[2]}'")
         if st.startswith("won") and sev != "low":
             illegal.append(f"{iid}: Won't fix is only allowed for Low severity")
-        if st != "resolved" and not st.startswith("won"):
+        if fu and round_ < FOLLOW_UP_ROUND:
+            illegal.append(f"{iid}: Follow-up is allowed from review round {FOLLOW_UP_ROUND} (this is round {round_})")
+        if sev in BLOCKING_SEVERITIES:  # #22: severity follows the failure direction
+            d = issue_direction(dict(enumerate(r)))
+            if d == "more work":
+                illegal.append(f"{iid}: a {r[1]} issue with Direction: more work must be Low")
+            elif d is None:
+                illegal.append(f"{iid}: a {r[1]} issue must state its failure direction (Direction: wrong result, "
+                               "or Direction: more work and Low)")
+        if fu:
+            fus.append(iid)  # recorded for a follow-up issue; never blocks, never "unresolved"
+        elif st != "resolved" and not st.startswith("won"):
             unresolved.append(iid)
             if sev in BLOCKING_SEVERITIES:
                 blocking.append(f"{iid} ({r[1]}, {r[2]})")
@@ -4455,6 +4724,14 @@ def cmd_verdict(args):
             problems.append("ACs not ticked in §11.1: " + ", ".join(unchecked))
         if problems:
             die("PASS refused:\n  - " + "\n  - ".join(problems))
+        # #22: a reviewer or sweeper must not change the work (a Bash write can get past the guard)
+        changed, how = review_tree_changes()
+        if changed:
+            more = f" and {len(changed) - 20} more" if len(changed) > 20 else ""
+            die(f"PASS refused: tracked files changed since Review began: {', '.join(changed[:20])}{more}. A reviewer "
+                "or sweeper must not change the work: restore them, or record FAIL so the implementer handles them "
+                "in Rework." + (" (compared by git tree: line endings and the exec bit were not checked)"
+                                if how == "git tree" else ""))
         # The final gate reuses the stored pass only if nothing in its key changed and the pass is anchored
         # in the audit trail (so a cache file written by other means runs fresh); `--fresh` always runs
         if not verify(fresh=args.fresh, require_anchor=True):
@@ -4470,7 +4747,22 @@ def cmd_verdict(args):
             f"Issues: {len(rows)} logged, {len(unresolved)} unresolved"
             + (f" (blocking: {', '.join(blocking)})" if blocking else "")
             + (f"; open Low: {', '.join(open_low)}" if open_low and args.result == "pass" else "")
-            + (f"  \nSuite and probes: {verdict_source(LAST_VERIFY)}" if args.result == "pass" else ""))
+            + (f"; follow-ups: {', '.join(fus)}" if fus else "")
+            + (f"  \nSuite and probes: {verdict_source(LAST_VERIFY)}" if args.result == "pass" else "")
+            + f"  \nReview round: {round_}")
+    if args.result == "fail":
+        changed, _ = review_tree_changes()
+        if changed:
+            body += f"  \nChanged since Review began: {', '.join(changed)}"
+    follow = ""
+    if fus and args.result == "pass":
+        slug = task_slug()
+        items = []
+        for fr in follow_ups(issue_rows(text)):
+            items.append(f"- {fr['id']} ({fr.get('severity', '')}, {issue_direction(fr) or '-'}, {fr.get('area', '')}): "
+                         f"{fr.get('description', '')}\n```sh\n{gh_issue_command(slug, round_, fr)}\n```")
+        follow = ("**Follow-ups** (not blocking; create each with the command below)\n" + "\n".join(items))
+        body += "\n\n" + follow
     set_block("verdict", body)
     write_status(new, f"verdict {args.result} by {args.by}")
     earlier = trail()
@@ -4483,6 +4775,8 @@ def cmd_verdict(args):
     print(f"✓ Verdict {args.result.upper()} → Status {new}"
           + (". Next: commit the reviewed work on the task branch, then `finish-task`." if new == "Done"
              else ". Next: /task-implement to fix the issues, then /task-review."))
+    if follow:
+        print("\n" + follow)
 
 
 def trail(slug: str | None = None) -> list:
@@ -4515,7 +4809,7 @@ def cmd_metrics(args):
     if slug and slug not in trails:
         die(f"no task {slug!r} (see `light-harness tasks`)")
     data = telemetry.kpis(trails, finished, telemetry.read_events(common),
-                          issue_rounds={s: issue_rounds(s) for s in trails})
+                          issue_rounds={s: issue_rounds(s) for s in trails}, levels=task_levels(trails))
     if args.json:
         print(json.dumps(data["tasks"][slug] if slug else data, indent=2, default=str))
     else:

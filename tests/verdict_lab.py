@@ -395,10 +395,29 @@ class Lab:
         return rc, out, self.runs() - n
 
 
-def build_template(root: Path, sandbox: Path, gitconfig: Path, harness_file: Path | None = None) -> Lab:
+LEVEL_LINE = re.compile(r"^\**Level:\**.*$", re.M | re.I)
+
+
+def set_level(contract: Path, level: str) -> None:
+    """Issue #22: put `**Level:** <level> — <reason>` in §1 (replacing a Level line, else after the Goal line)."""
+    text = contract.read_text(encoding="utf-8")
+    line = f"**Level:** {level} — one function, no shared logic"
+    goal = text.split("<!-- harness:goal -->", 1)[1].split("<!-- /harness:goal -->", 1)[0]
+    if LEVEL_LINE.search(goal):
+        new_goal = LEVEL_LINE.sub(lambda m: line, goal, count=1)
+    else:
+        new_goal = re.sub(r"^(\*\*Goal:\*\*[^\n]*\n)", lambda m: m.group(1) + line + "\n", goal, count=1, flags=re.M)
+    assert new_goal != goal, "no Goal line to put the Level after"
+    contract.write_text(text.replace(goal, new_goal, 1), encoding="utf-8")
+
+
+def build_template(root: Path, sandbox: Path, gitconfig: Path, harness_file: Path | None = None,
+                   level: str | None = None, extra_files: dict | None = None) -> Lab:
     """The toy task in Build: plan approved, red gate passed on a stub, the implementation committed and three
     Low issues logged. `harness_file` replaces the copied harness.py (the base-commit copy for the BR-7
-    oracle)."""
+    oracle). Issue #22: `level` sets §1's Level line before the plan is approved (None: no Level line), and
+    `extra_files` ({relative path: text}) are committed in the repo before the task starts. The approval's
+    output is kept in `lab.approve_out`."""
     lab = Lab(root, sandbox, gitconfig)
     shutil.copytree(PLUGIN_SRC, lab.plugin, ignore=shutil.ignore_patterns("__pycache__"))
     if harness_file is not None:
@@ -409,18 +428,22 @@ def build_template(root: Path, sandbox: Path, gitconfig: Path, harness_file: Pat
     write(lab.repo / "src" / "m.py", "def double(x):\n    return x + x\n")
     write(lab.repo / "src" / "util.py", "def helper():\n    return 1\n")
     write(lab.repo / ".gitignore", ".env\n")
+    for rel, body in (extra_files or {}).items():
+        write(lab.repo / rel, body)
     lab.git("add", "-A", cwd=lab.repo)
     lab.git("commit", "-qm", "existing", cwd=lab.repo)
     lab.ok("start-task", SLUG, task=False)
     edit(lab.contract, "<one or two sentences: what outcome, for whom>", "Triple numbers",
          "| EX-1 | <input> | <expected> | <happy path / edge / error> |", "| EX-1 | 2 | 6 | happy |",
          "- AC-1: <Given … When … Then …>", "- AC-1: Given 2, then 6")
+    if level is not None:
+        set_level(lab.contract, level)
     lab.ok("set-status", "Initialize")
     edit(lab.contract, "| R-1 | <risk> | <L/M/H> | <L/M/H> | <mitigation> |", "| R-1 | none | L | L | none |",
          "| <area> | <change> | <who/what is affected> | <how to undo> |", "| src/t.py | new | none | delete |",
          "- <src/path/or/glob>", "- src/**\n- tests/**", "1. <step> (AC-1)", "1. triple (AC-1)")
     lab.ok("set-status", "Plan")
-    lab.human_ok("approve", "--name", "Human Approver")
+    lab.approve_out = lab.human_ok("approve", "--name", "Human Approver")
     lab.ok("set-status", "Build")
     write(lab.task / "tests" / "test_t.py", TOY_TEST)
     lab.code(STUB)

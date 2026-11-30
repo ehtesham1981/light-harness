@@ -25,10 +25,12 @@ If resuming from **Rework**, read every unresolved issue in §11.2 first. **Your
 - Before handing back, run the Invariant/Preservation sweep tests and `light-harness verify --task <name>`, which also re-runs the reviewer's saved probes, and check the fix didn't open a new hole in the same rule.
 - If you believe a saved probe is wrong (it ignores the rule's `Allowed changes:`, or crashes), don't work around it: explain why in §10.3 and ask the human to run `python "${CLAUDE_PLUGIN_ROOT}/scripts/harness.py" probe drop <id> --task <name> --name "Full Name" --reason "..."` in their own terminal, in the project's main folder.
 - You may set an issue's status to **Fixed**, but never to Resolved.
+- Leave **Follow-up** rows alone: from review round 3 the reviewer may mark an issue that is neither a regression nor inside the approved sweep as a Follow-up. It doesn't block a pass and is handed to the human as a separate issue, so it isn't part of this round's work. Don't change its status or its `Direction:`.
 
 ### 1. Tests first (skip if the red gate is already ✓)
 Delegate to the **`light-harness:test-author`** subagent: "Write the acceptance tests from contract.md §2–§4 and the §8.4 test strategy, targeting the §8.2 interfaces. Report the AC → tests mapping."
 Review what it wrote: every AC covered, examples used verbatim, real assertions, and a generated sweep (tagged `BR-n [sweep]`) against the oracle for every `[Invariant]` or `[Preservation]` BR, with dimensions that include values the rule doesn't recognise.
+On a `small` task (§1 `**Level:** small`), check also that each sweep follows its §8.4 entry's `seed:` and `sample:` (at most 200 cases unless the rule is tagged `critical`), and that no test file is over 200 KB: `verify` fails on a test file added or changed by a small task that is larger than 200 KB, so generate expected results from a small fixture set or from `light-harness baseline` instead of committing a large golden file.
 
 ### 2. Stubs
 Create the minimal stubs from §8.2 (correct signatures, bodies raising `NotImplementedError`) in files within §8.1 scope, so tests import and fail on behaviour, not on collection errors. Write no logic yet.
