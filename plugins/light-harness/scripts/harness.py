@@ -898,9 +898,23 @@ def in_suite_rules(text: str | None) -> set:
             and any(IN_SUITE in e.splitlines()[0] for e in sweep_entries(text, br))}
 
 
+def task_added_text(files, base=None) -> dict:
+    """{file: the lines this task added to it}, from the diff against the task's base (the whole file when
+    there is no task base, or for a file git doesn't track yet)."""
+    base = base if base is not None else task_base_row()
+    out = {}
+    for f in files:
+        if not (ROOT / f).is_file():
+            continue
+        out[f] = "\n".join(added_lines(snap_of(base[1]), f)) if base else \
+            (ROOT / f).read_text(encoding=UTF8, errors="ignore")
+    return out
+
+
 def tracked_sweep_tags(text: str | None, files: dict) -> list[tuple[str, str]]:
     """(file, rule) for each `BR-n [sweep]` tag of this contract's input-space rules in tracked test files,
-    leaving out rules whose §8.4 entry is `[in-suite]`."""
+    leaving out rules whose §8.4 entry is `[in-suite]`. `files` maps each file to the text to scan: the lines
+    this task added (task_added_text), so an earlier task's tag in a file this task edits isn't counted."""
     keep = in_suite_rules(text)
     brs = [br for br, s in rule_specs(text).items() if s["kind"] in SPACE_KINDS and br not in keep]
     out = []
@@ -1720,9 +1734,11 @@ def note_sweep_child(pid: int) -> None:
 
 
 def sweep_holder_alive(rec: dict) -> bool:
-    """The sweep lock's holder, or the child it started, is still running."""
+    """The sweep lock's holder, or the child it started, is still running. A child without a recorded
+    start time counts as gone: its pid alone could be any process's by now."""
+    child_start = _start_token(rec.get("child_start"))
     return holder_alive(rec.get("pid", 0), rec.get("start")) or \
-        (bool(rec.get("child_pid")) and holder_alive(rec.get("child_pid"), rec.get("child_start")))
+        (bool(rec.get("child_pid")) and bool(child_start) and holder_alive(rec.get("child_pid"), child_start))
 
 
 def sweep_waiting_line(rec: dict, now: float | None = None) -> str:
@@ -1784,8 +1800,8 @@ def cmd_sweep_run(args):
         print("usage: light-harness sweep-run -- <command> [args...]", file=sys.stderr)
         sys.exit(2)
     with sweep_lock("sweep-run"):
-        try:
-            proc = subprocess.Popen(cmd)
+        try:  # its own process group on POSIX, so kill_tree can stop everything it starts
+            proc = subprocess.Popen(cmd, **({"start_new_session": True} if os.name != "nt" else {}))
         except FileNotFoundError as e:
             print(f"can't run {cmd[0]}: {e}", file=sys.stderr)
             rc = 127
@@ -1793,9 +1809,12 @@ def cmd_sweep_run(args):
             note_sweep_child(proc.pid)
             try:
                 rc = proc.wait()
-            except BaseException:  # interrupted: stop the command too, as subprocess.run would
-                proc.kill()
-                proc.wait()
+            except BaseException:  # interrupted: stop the command and everything it started
+                kill_tree(proc.pid)
+                try:
+                    proc.wait(timeout=30)
+                except Exception:  # noqa: BLE001 - best effort; the lock is released either way
+                    pass
                 raise
     sys.exit(rc)
 
@@ -2944,14 +2963,22 @@ def run_tests(cfg, files=None):
     return rc, out, results
 
 
-_SWEEP_PATH = re.compile(r"(?:^|[./\\])light-harness[./\\]sweeps[./\\]")
+# The task's sweep folder in a junit report: a path holding `.light-harness/sweeps/` (the dot anchors it,
+# so a project's own `light-harness/sweeps/` doesn't count), or a dotted classname that starts with it
+# (pytest's `.light-harness.sweeps.test_x`; runners that drop the leading dot write `light-harness.sweeps.…`).
+_SWEEP_FILE = re.compile(r"(?:^|/)\.light-harness/sweeps/")
+_SWEEP_CLASS = re.compile(r"^\.?light-harness\.sweeps\.")
 
 
 def suite_ran_sweeps(results: dict) -> list[str]:
     """Tests of a regression-suite run that come from the task's sweep folder (by classname or junit file):
-    `test_cmd`'s own discovery reached .light-harness/sweeps/, which vitest and jest don't skip."""
-    return sorted(n for n in results if _SWEEP_PATH.search(n.split("::", 1)[0])
-                  or _SWEEP_PATH.search(LAST_FILES.get(n, "")))
+    `test_cmd`'s own discovery reached .light-harness/sweeps/, which vitest and jest don't skip. A report
+    with neither (jest-junit's defaults) can't be checked."""
+    def path_hit(p: str) -> bool:
+        return bool(_SWEEP_FILE.search(p.replace("\\", "/")))
+
+    return sorted(n for n in results if _SWEEP_CLASS.search(n.split("::", 1)[0])
+                  or path_hit(n.split("::", 1)[0]) or path_hit(LAST_FILES.get(n, "")))
 
 
 def sweep_leak_message(leaked: list[str]) -> str:
@@ -3030,17 +3057,23 @@ def run_suite(cfg: dict, gate: str, files=None, scope: str | None = None) -> tup
 def run_sweeps(cfg: dict, gate: str, files: list[str], cache: str | None = None,
                key: str | None = None) -> tuple[int, str, dict]:
     """The task's sweeps as their own pass (scope "sweep"), after the regression suite; returns
-    run_tests's tuple. LAST_RESULTS keeps the suite's results with the sweeps' added (run_tests alone would
-    leave only the sweeps', and the baseline for the next task is taken from it)."""
-    suite = dict(LAST_RESULTS)
+    run_tests's tuple, whose results are the sweeps' only. Sweep results stay in that channel: LAST_RESULTS
+    and LAST_FILES keep the regression suite's (the next task's baseline, the red gate's `tests` and
+    `existing` and the stored reuse results are the tracked suite's alone), so a later task's sweep of the
+    same name is never an "existing" test."""
+    suite, where = dict(LAST_RESULTS), dict(LAST_FILES)
     # one sweep at a time on the machine, and one worker inside it: `{concurrency}` is 1 in the sweep pass
     cfg = dict(cfg, test_cmd_files=[a.replace(CONC, "1") if isinstance(a, str) else a
                                     for a in cfg.get("test_cmd_files") or []])
-    with sweep_lock(gate), suite_timer(gate, cache, key, scope="sweep") as run:
-        ret = run_tests(cfg, files=files)
-        run["rc"] = ret[0]
-    LAST_RESULTS.clear()
-    LAST_RESULTS.update({**suite, **ret[2]})
+    try:
+        with sweep_lock(gate), suite_timer(gate, cache, key, scope="sweep") as run:
+            ret = run_tests(cfg, files=files)
+            run["rc"] = ret[0]
+    finally:
+        LAST_RESULTS.clear()
+        LAST_RESULTS.update(suite)
+        LAST_FILES.clear()
+        LAST_FILES.update(where)
     return ret
 
 
@@ -3493,12 +3526,11 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
                     leaked = suite_ran_sweeps(results)
                     probe_runs = run_probes(saved)
                     run["rc"] = rc
-                if sweeps:  # their own pass, after the regression suite
-                    src, sout, sresults = run_sweeps(cfg, gate, sweeps, cache, key)
+                if sweeps:  # their own pass, after the regression suite; their results stay apart
+                    src, sout, _ = run_sweeps(cfg, gate, sweeps, cache, key)
                     sweep_rc = src
                     if src:
                         fails.append(f"Green gate: sweeps failed (exit {src})\n```\n{tail(sout)}\n```")
-                    results = {**results, **sresults}
             except SuiteTimeout:
                 drop_reuse()  # a timed-out run is a failing real run
                 raise
@@ -3628,6 +3660,12 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
                      "in this task's tests")
     if swept and not missing_sweeps(text, alltests):
         info.append(f"Traceability: {', '.join(swept)} swept by [sweep]-tagged tests")
+
+    # 5b. a `BR-n [sweep]` tag this task added to a tracked test (one added after the red gate included)
+    for f, br in tracked_sweep_tags(text, task_added_text(list(texts))):
+        fails.append(f"Sweep isolation: {f} carries `{br} [sweep]`, but a task's sweeps live in {SWEEPS}/ "
+                     f"(never committed); for a cheap sweep the plan keeps in the suite, §8.4 marks the entry "
+                     f"`{br} [sweep] {IN_SUITE}`")
 
     # 6. over-fit: a rework regression test whose inputs all come from its issue's text
     warns += overfit_warnings(issue_rows(text), texts)
@@ -4596,7 +4634,7 @@ def cmd_redgate(args):
     if missing:
         die(f"this task's tests don't reference: {', '.join(missing)} (each AC needs at least one test; "
             f"a sweep in {SWEEPS}/ doesn't count for an AC)")
-    tagged = tracked_sweep_tags(text, tracked)
+    tagged = tracked_sweep_tags(text, task_added_text(mine, base))
     if tagged:
         die("these tracked test files carry a `[sweep]` tag, but a task's sweeps live in its own sweep folder, "
             f"{SWEEPS}/ (never committed): "
@@ -4615,10 +4653,10 @@ def cmd_redgate(args):
     leaked = suite_ran_sweeps(results)
     if leaked:
         die("Sweep isolation: " + sweep_leak_message(leaked))
-    if sweeps:  # their own pass, after the regression suite
+    sresults = {}
+    if sweeps:  # their own pass, after the regression suite; their results stay apart from the suite's
         src, sout, sresults = run_sweeps(cfg, "redgate", sweeps)
         rc, out = combined_rc(cfg, rc, src), (out + "\n" + sout).strip()
-        results = {**results, **sresults}
     if rc == 0:
         die("tests PASS before implementation — they don't prove anything yet. "
             "The test-author must write tests that fail against the stubs.")
@@ -4627,8 +4665,10 @@ def cmd_redgate(args):
             f"exist so tests import and fail on assertions.\n{tail(out)}")
     # Tests that passed before this task (earlier tasks, existing code) are expected to pass;
     # only this task's new tests must fail against the stubs.
+    # A sweep is never an existing test: only the tracked suite's results meet the baseline
     existing = (baseline_tests() or set()) & set(results)
-    passing = sorted(n for n, o in results.items() if o == "passed" and n not in existing)
+    passing = sorted([n for n, o in results.items() if o == "passed" and n not in existing]
+                     + [n for n, o in sresults.items() if o == "passed"])
     # A Preservation sweep compares the new code with the base outcomes, so it passes on stubs that keep
     # the base code. It is recognised by its tag (`BR-n [sweep]` for a Preservation rule, on that test in
     # that module) and its own name (`…sweep…`); listed for the reviewer instead of refused.
@@ -4638,9 +4678,9 @@ def cmd_redgate(args):
     passing_sweeps = [n for n in passing if is_tagged_sweep(n, names)]
     passing = [n for n in passing if n not in passing_sweeps]
     broken = sorted(n for n in existing if results[n] != "passed")
-    skipped = sorted(n for n, o in results.items() if o == "skipped")
-    errors = sorted(n for n, o in results.items() if o == "error")
-    TEL.update(new_tests=len(set(results) - existing), passing_new=len(passing), passing_sweeps=len(passing_sweeps),
+    skipped = sorted(n for r in (results, sresults) for n, o in r.items() if o == "skipped")
+    errors = sorted(n for r in (results, sresults) for n, o in r.items() if o == "error")
+    TEL.update(new_tests=len(set(results) - existing) + len(sresults), passing_new=len(passing), passing_sweeps=len(passing_sweeps),
                skipped=len(skipped), errored=len(errors), existing_broken=len(broken))
     if skipped:
         die("skipped tests at red gate: " + ", ".join(skipped))
@@ -4655,7 +4695,7 @@ def cmd_redgate(args):
             "plan_hash": plan_hash(text), "when": now()}
     if snap:
         meta["sweeps"] = snap
-    new_count = len(results) - len(existing)
+    new_count = len(results) - len(existing) + len(sresults)
     lines = [f"**Passed** {now()} — {new_count if results else '?'} new tests, all failing against stubs"
              + (f" apart from {len(passing_sweeps)} Preservation sweep(s)." if passing_sweeps else "."),
              f"- Test files locked: {', '.join(tests)}",

@@ -147,7 +147,8 @@ def test_rule1_redgate_refuses_sweeps_without_test_cmd_files(base, tmp_path):
 
 def test_rule1_redgate_runs_and_snapshots_sweeps(base, tmp_path):
     """Rule 1 (red gate): the BR-1 [sweep] tag that exists only in the sweep file satisfies missing_sweeps; the
-    red gate runs the sweep (its counter moves), lists its test id in redgate.json `tests`, records every file
+    red gate runs the sweep (its counter moves), keeps its test id out of redgate.json `tests` (sweep results stay
+    in their own channel, review round 2), records every file
     of the folder (helpers too) with its sha256 in redgate.json `sweeps`, and keeps sweeps.json (path: text)."""
     toy = S.clone(base, "build", tmp_path / "t")
     helper = toy.task / ".light-harness" / "sweeps" / "gen_helper.py"
@@ -155,7 +156,8 @@ def test_rule1_redgate_runs_and_snapshots_sweeps(base, tmp_path):
     S.redgate_with_sweep(toy)
     assert S.sweep_runs(toy) >= 1, "the red gate didn't run the sweep"
     meta = json.loads(S.trail_file(toy, "redgate.json"))
-    assert any(S.SWEEP_ID_PART in t for t in meta["tests"]), meta["tests"]
+    assert not any(S.SWEEP_ID_PART in t for t in meta["tests"]), meta["tests"]
+    assert not any(S.SWEEP_ID_PART in t for t in meta["existing"]), meta["existing"]
     assert meta.get("sweeps") == {S.SWEEP_REL: S.sha256(toy.task / S.SWEEP_REL),
                                   ".light-harness/sweeps/gen_helper.py": S.sha256(helper)}, meta.get("sweeps")
     kept = json.loads(S.trail_file(toy, "sweeps.json") or "{}")
