@@ -149,7 +149,7 @@ DEFAULT_CONFIG = {
                         "jest.config.*", "vitest.config.*", "samples/**"],
     "always_allowed": [".gitignore", "README.md"],
     "worktree_dir": ".tasks",
-    "parallel": 3,          # sweeper subagents and saved probes that run at once (1-4)
+    "parallel": 3,          # accepted (1-4); since issue #37 sweepers and saved probes run one at a time
     "probe_timeout": 600,   # seconds before a saved probe counts as broken
     "suite_timeout": 3600,  # seconds before a suite run is killed and its gate fails (exit 124)
 }
@@ -165,14 +165,9 @@ def parallel_limit(cfg: dict) -> int:
 
 
 def probe_workers(raw: dict | None = None) -> int:
-    """How many saved probes run at once. A task whose config predates 1.8 (no `parallel` key, and the
-    config is frozen once approved) keeps running them one at a time, as its probes were written for."""
-    if raw is None:
-        try:
-            raw = json.loads(CONFIG.read_text(encoding=UTF8)) if CONFIG and CONFIG.exists() else {}
-        except (OSError, ValueError):
-            raw = {}
-    return parallel_limit(raw) if isinstance(raw, dict) and "parallel" in raw else 1
+    """How many saved probes run at once: always one (issue #37: sweeps never run in parallel, and a saved
+    probe is a sweep's finding). `parallel` is still accepted in the config but fans nothing out."""
+    return 1
 
 
 def probe_timeout(cfg: dict) -> int:
@@ -1678,6 +1673,74 @@ def run_slot(gate: str | None = None):
                         time.sleep(0.05)
 
 
+SWEEP_LOCK = "sweep.lock"                    # in slot_dir(): the one sweep run on this machine
+
+
+def sweep_waiting_line(rec: dict, now: float | None = None) -> str:
+    return "waiting for the sweep lock: " + waiting_line([rec], now).split(": ", 1)[1]
+
+
+@contextlib.contextmanager
+def sweep_lock(gate: str | None = None):
+    """Hold the machine-wide sweep lock for the duration (issue #37): one sweep run at a time on this
+    machine, whatever the repo or task: a gate's sweep pass, or a reviewer's sweeper under `sweep-run`.
+    Waits (no time limit) while a live process holds it; a dead holder's lock is taken over. Taken before
+    the task's run lock and a run slot, so a sweep never holds a slot while it waits."""
+    d = slot_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    lock, guard = d / SWEEP_LOCK, d / ".sweep-guard"
+    shown = None
+    while True:
+        with _os_lock(guard):
+            try:
+                fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                fd = None
+                old = read_record(lock)
+                if not holder_alive(old.get("pid", 0), old.get("start")) or old.get("pid") == os.getpid():
+                    with contextlib.suppress(OSError):
+                        lock.unlink()
+                    continue
+            if fd is not None:
+                os.write(fd, json.dumps(_holder_record(gate or "sweep")).encode(UTF8))
+                os.close(fd)
+                break
+        who = (old.get("pid"), old.get("start"))
+        if who != shown:
+            print(sweep_waiting_line(old), flush=True)
+            shown = who
+        time.sleep(SLOT_POLL)
+    try:
+        yield
+    finally:
+        with _os_lock(guard):
+            for i in range(20):  # another process may hold it open for an instant (Windows)
+                try:
+                    if read_record(lock).get("pid") == os.getpid():
+                        lock.unlink(missing_ok=True)
+                    break
+                except OSError:
+                    if i < 19:
+                        time.sleep(0.05)
+
+
+def cmd_sweep_run(args):
+    """Run a reviewer sweeper's command under the machine-wide sweep lock and exit with its exit code."""
+    cmd = list(args.command or [])
+    if cmd[:1] == ["--"]:
+        cmd = cmd[1:]
+    if not cmd:
+        print("usage: light-harness sweep-run -- <command> [args...]", file=sys.stderr)
+        sys.exit(2)
+    with sweep_lock("sweep-run"):
+        try:
+            rc = subprocess.run(cmd).returncode
+        except FileNotFoundError as e:
+            print(f"can't run {cmd[0]}: {e}", file=sys.stderr)
+            rc = 127
+    sys.exit(rc)
+
+
 def temp_root() -> Path:
     """Where per-run temp folders go: LIGHT_HARNESS_TEMP_ROOT if set (tests), else a short folder on
     the drive of the user's TEMP on Windows (<drive>:\\lh-tmp, so socket paths stay short; <TEMP>\\lh
@@ -2825,7 +2888,7 @@ def run_sweeps(cfg: dict, gate: str, files: list[str], cache: str | None = None,
                key: str | None = None) -> tuple[int, str, dict]:
     """The task's sweeps as their own pass (scope "sweep"), after the regression suite; returns
     run_tests's tuple."""
-    with suite_timer(gate, cache, key, scope="sweep") as run:
+    with sweep_lock(gate), suite_timer(gate, cache, key, scope="sweep") as run:
         ret = run_tests(cfg, files=files)
         run["rc"] = ret[0]
     return ret
@@ -4687,10 +4750,14 @@ def main():
                                                 ".py, .sh, .js/.mjs/.cjs)")
     s.add_argument("--name", help="drop: your full name"); s.add_argument("--reason", help="drop: why")
     s.set_defaults(f=cmd_probe)
+    s = sub.add_parser("sweep-run", help="run a sweep command under the machine-wide sweep lock (one sweep at a "
+                                         "time on this machine): sweep-run -- <command> [args...]")
+    s.add_argument("command", nargs=argparse.REMAINDER, help="the command, after --")
+    s.set_defaults(f=cmd_sweep_run)
     s = sub.add_parser("version", help="print the harness version")
     s.set_defaults(f=lambda a: print(__version__))
     args = ap.parse_args()
-    if args.cmd != "version" and not _toplevel(ROOT):
+    if args.cmd not in ("version", "sweep-run") and not _toplevel(ROOT):
         die(f"{ROOT} isn't inside a git repository. Light Harness runs tasks in git worktrees; "
             "run `git init` and make a first commit, then retry.")
     if args.task and args.cmd not in ("start-task", "finish-task", "tasks", "show", "log", "forget", "uninstall",
