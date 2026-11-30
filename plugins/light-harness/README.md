@@ -9,10 +9,10 @@ Install:
 ```
 
 Commands: `/light-harness:task-init`, `/light-harness:task-plan`, `/light-harness:task-implement`, `/light-harness:task-review`.
-Subagents: `light-harness:explorer`, `light-harness:test-author`, `light-harness:reviewer`, `light-harness:sweeper` (sweeps input-space rules in parallel with the reviewer; `parallel` in the task config, default 3, at most 4).
+Subagents: `light-harness:explorer`, `light-harness:test-author`, `light-harness:reviewer`, `light-harness:sweeper` (sweeps input-space rules beside the reviewer, one sweeper after another, each sweep through `light-harness sweep-run --`).
 Review speed (1.8):
 - `verify` reuses a passing run of the suite and probes for as long as its key (code, locked tests, probes, config, harness version and the run environment) is unchanged, however old it is; it says `cached, key <12 hex>`, and `status` shows it too. `verify --fresh` re-runs.
-- Saved probes run in parallel under `probe_timeout`.
+- Saved probes run one at a time under `probe_timeout`.
 - `baseline --out <dir>` (a new or empty folder) gives each sweeper its own base copies.
 Parallel tasks share the machine (2.0):
 - Suite and probe runs take a machine-wide run slot (`git config --global lightharness.slots N`, default cores ÷ 8) and wait, saying who is ahead, when all are taken. `{concurrency}` in `test_cmd` becomes cores ÷ slots; slots alone doesn't cap how many test files one run starts, so the gates warn when a parallel runner has no `{concurrency}`.
@@ -20,7 +20,11 @@ Parallel tasks share the machine (2.0):
 - A suite past `suite_timeout` (default 3600 s) is killed with its process tree and fails the gate with exit 124. A killed run's lock or slot is taken over at once on every OS, and its orphaned suite is stopped.
 - Each run gets its own empty TEMP folder (`<drive>:\lh-tmp\…` on Windows, `$TMPDIR/lh/…` elsewhere), removed afterwards (one user per machine in this version; see the README).
 Verdict reuse (2.1):
-- `verdict pass` reuses the stored pass when its key is unchanged and the pass is anchored in the audit trail, and runs fresh otherwise; `verdict pass --fresh` forces a run.
+- `verdict pass` reuses the stored pass when its key is unchanged and the pass is anchored in the audit trail; otherwise it refuses and runs nothing (re-run `verify` and review again); `verdict pass --fresh` forces a run.
+Sweeps:
+- A task's `[sweep]` tests live in its `.light-harness/sweeps/` (never committed; written before the red gate, locked by it). The red gate and `verify` run them as their own pass after the regression suite with `test_cmd_files` (the test command with a `{files}` element), e.g. pytest `["python3", "-m", "pytest", "-q", "{files}"]`, `node --test` `["node", "--test", "--test-reporter=junit", "--test-reporter-destination=.light-harness/junit.xml", "{files}"]`. `verify` checks them byte for byte against the red-gate snapshot. No later task runs them.
+- One sweep at a time per machine: every sweep pass, and every sweeper's script run with `light-harness sweep-run -- <command…>`, takes the machine-wide sweep lock. `parallel` is still accepted but no longer fans sweepers or probes out.
+- Each saved probe becomes a tracked regression test before PASS (`probe promote <id> --test <path>`), or a human waives it (`probe waive <id> --reason "..."`, human-only); `verdict pass` and `finish-task` refuse until then.
 Guard speed (2.1.1):
 - The session start records the Python interpreter once, so the guard and the CLI skip the version probe on every call; a plain `Read` is decided in the shell without starting Python. Guard decisions are unchanged.
 CLI (on PATH in Claude Code sessions): `light-harness`. KPIs: `light-harness metrics`, including each task's time split into agent, human and idle time and its test-suite cost: suite runs, cache hit rate and suite minutes (engineer KPIs are opt-in, under a nickname).
