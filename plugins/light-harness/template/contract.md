@@ -95,7 +95,7 @@ Each step names the AC(s) it satisfies.
 <!-- /harness:steps -->
 
 ### 8.4 Test Strategy
-Map every AC to the tests that will prove it. For each `[Invariant]` or `[Preservation]` rule, add a sweep entry: a bullet with `BR-n [sweep]` and the test, naming its `generator:` (the dimensions and their values, including ones the rule doesn't recognise; a full cross product or a fixed seed) and its `oracle:` (how each expected outcome is computed), on that line or its sub-bullets. The sweep file goes in the task's `.light-harness/sweeps/` (never committed; the config needs `test_cmd_files` to run it). Examples illustrate; the sweep proves.
+Map every AC to the tests that will prove it. For each `[Invariant]` or `[Preservation]` rule, add a sweep entry: a bullet with `BR-n [sweep]` and the test, naming its `generator:` (the dimensions and their values, including ones the rule doesn't recognise; a full cross product or a fixed seed) and its `oracle:` (how each expected outcome is computed), on that line or its sub-bullets. The sweep file goes in the task's `.light-harness/sweeps/` (never committed; the config needs `test_cmd_files` to run it). For a cheap sweep kept in the tracked suite, write `BR-n [sweep] [in-suite]`. Examples illustrate; the sweep proves.
 <!-- harness:test-strategy -->
 - AC-1 → <unit / integration test description, examples used>
 <!-- /harness:test-strategy -->
