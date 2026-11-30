@@ -3426,6 +3426,18 @@ def reuse_anchored(entry: dict) -> bool:
         return False
 
 
+def reuse_checks_sweeps(entry: dict | None, rg_state) -> dict | None:
+    """The stored pass `entry`, or None when it can't stand in for a run: the task has sweeps (in its red-gate
+    snapshot) but the entry has no per-test sweep results (stored before they were kept), so its sweeps can't
+    be checked one by one. The one rule for both verify and `anchored_hit()`, so they always agree."""
+    if not entry:
+        return None
+    rg = json.loads(state_file(rg_state, "redgate.json") or "{}") if rg_state else {}
+    if rg.get("sweeps") and not isinstance(entry.get("sweep_results"), dict):
+        return None
+    return entry
+
+
 def anchored_hit():
     """The stored verify pass that `verdict pass` would reuse now (same key, anchored in the audit trail), or
     None. Runs nothing."""
@@ -3435,6 +3447,7 @@ def anchored_hit():
             return None
         appr = latest("harness: plan-approved")
         _, entry = verify_reuse_decision(reuse_key(load_config(), probes(), rg_state, appr[1] if appr else ""), False)
+        entry = reuse_checks_sweeps(entry, rg_state)
         return entry if entry and reuse_anchored(entry) else None
     except (Exception, SystemExit):  # noqa: BLE001 - no reusable pass
         return None
@@ -3528,7 +3541,7 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
         cache, hit = verify_reuse_decision(key, fresh)
         if hit and require_anchor and not reuse_anchored(hit):  # downgrade only: an unanchored hit runs
             cache, hit = "miss", None
-        if hit and sweeps and not isinstance(hit.get("sweep_results"), dict):
+        if hit and not reuse_checks_sweeps(hit, rg_state):
             cache, hit = "miss", None  # stored before sweep results were kept: they can't be checked, so run
         LAST_VERIFY.update(cache=cache, key=key, label=hit.get("label", "?") if hit else None)
         gate = "review" if get_status(text) == "Review" else "verify"
@@ -4691,6 +4704,13 @@ def cmd_redgate(args):
     sresults = {}
     if sweeps:  # their own pass, after the regression suite; their results stay apart from the suite's
         src, sout, sresults = run_sweeps(cfg, "redgate", sweeps)
+        if not sresults and (src == 0 or src in cfg["red_exit_codes"]):
+            die(f"the sweep pass (exit {src}) wrote no junit results for its {len(sweeps)} file(s), so its tests "
+                "can't be checked one by one. `test_cmd_files` must write the junit report the harness reads: "
+                f"with pytest, `junit_arg` (now {json.dumps(cfg.get('junit_arg') or '')}) is appended to it; "
+                "with `node --test`, put `--test-reporter=junit` and `--test-reporter-destination=<junit_path>` "
+                "in `test_cmd_files` itself; with jest, the jest-junit reporter. Fix the config during "
+                f"/light-harness:task-plan.\n{tail(sout)}")
         rc, out = combined_rc(cfg, rc, src), (out + "\n" + sout).strip()
     if rc == 0:
         die("tests PASS before implementation — they don't prove anything yet. "
