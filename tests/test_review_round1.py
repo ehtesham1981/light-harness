@@ -56,9 +56,9 @@ def test_f1_fresh_verdict_baseline_keeps_suite_tests(base, tmp_path):
     toy.ok("verify")
     toy.ok("verdict", "pass", "--fresh")
     passing = json.loads(S.trail_file(toy, "baseline.json"))["passing"]
-    suite = [n for n in passing if not n.startswith("light-harness.sweeps")]
-    assert any(n.startswith("tests.test_t::") for n in suite), passing
-    assert any(n.startswith("tests.test_old::") for n in suite), passing
+    assert not [n for n in passing if "sweeps" in n], passing  # sweeps stay in their own channel
+    assert any(n.startswith("tests.test_t::") for n in passing), passing
+    assert any(n.startswith("tests.test_old::") for n in passing), passing
 
 
 def test_f1_cached_verdict_baseline_keeps_suite_tests(base, tmp_path):
@@ -69,6 +69,7 @@ def test_f1_cached_verdict_baseline_keeps_suite_tests(base, tmp_path):
     toy.ok("verify")
     toy.ok("verdict", "pass")
     passing = json.loads(S.trail_file(toy, "baseline.json"))["passing"]
+    assert not [n for n in passing if "sweeps" in n], passing
     assert any(n.startswith("tests.test_t::") for n in passing), passing
 
 
