@@ -309,10 +309,12 @@ def _suite_with(tree):
 
 @pytest.mark.parametrize("fn,gate", [("cmd_redgate", "redgate"), ("ensure_baseline", "baseline")])
 def test_ac2_callers_pass_gate(fn, gate):
-    """AC-2 BR-1: cmd_redgate and ensure_baseline run the suite through run_suite(cfg, <their gate>)."""
+    """AC-2 BR-1: cmd_redgate and ensure_baseline run the suite through run_suite(cfg, <their gate>). Issue #31
+    added cmd_redgate's scoped run, recorded as `targeted` (tests/test_redgate_scoped.py checks it)."""
     tree = _fn_tree(getattr(harness, fn))
     calls = _calls(tree, "run_suite")
-    assert [ast.unparse(c) for c in calls] == [f"run_suite(cfg, '{gate}')"]
+    extra = ["run_suite(cfg, 'redgate', files=run_files, scope='targeted')"] if fn == "cmd_redgate" else []
+    assert sorted(ast.unparse(c) for c in calls) == sorted([f"run_suite(cfg, '{gate}')"] + extra)
     assert _calls(tree, "run_tests") == []
 
 

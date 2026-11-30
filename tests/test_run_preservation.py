@@ -11,6 +11,8 @@ themselves are checked by the example tests of AC-5, AC-6 and AC-8. Issue #39, m
 fresh `verdict pass` (its `Suite and probes: fresh run` line and its suite record's `miss`); the gate sweep
 undoes exactly those two before comparing (tests/test_verdict_reuse.py checks them). Issue #22 added the verdict
 block's last line `Review round: N` (tests/test_review_rounds.py checks it); the gate sweep strips that line too.
+Issue #31, also later, added the red-gate block's `- Mode: full suite` line; the sweep removes exactly that
+line before comparing (tests/test_redgate_scoped.py checks it and the scoped mode).
 """
 from __future__ import annotations
 
@@ -58,6 +60,15 @@ def _without_issue39_changes(rec: dict) -> dict:
     suite = [dict(e, cache="bypass") if e.get("gate") == "review" and e.get("cache") == "miss" else e
              for e in rec["suite"]]
     return dict(rec, blocks=blocks, suite=suite)
+
+
+def _without_issue31_changes(rec: dict) -> dict:
+    """Undo the one change issue #31 made to a red gate without `test_cmd_files`, which postdates this golden
+    file: the red-gate block's `- Mode: full suite` line, right after its first line."""
+    blocks = dict(rec["blocks"])
+    if isinstance(blocks.get("redgate"), str):
+        blocks["redgate"] = blocks["redgate"].replace("\n- Mode: full suite\n", "\n", 1)
+    return dict(rec, blocks=blocks)
 
 
 def test_br7_run_tests_sweep(tmp_path):
@@ -108,6 +119,7 @@ def test_br7_gates_sweep(tmp_path, tmp_path_factory):
         a, b = RS.comparable_gate(got[k]), RS.comparable_gate(GOLDEN["gates"][k])
         if k.startswith("verdict pass |"):
             a = _without_issue39_changes(a)
+        a = _without_issue31_changes(a)
         if a != b:
             diffs.append(f"{k}: {_first_diff(a, b)}")
     print(f"BR-7 gates sweep: {len(diffs)} of {len(keys)} gate runs differ from the base harness")

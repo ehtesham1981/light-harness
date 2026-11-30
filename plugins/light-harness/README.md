@@ -21,6 +21,8 @@ Parallel tasks share the machine (2.0):
 - Each run gets its own empty TEMP folder (`<drive>:\lh-tmp\…` on Windows, `$TMPDIR/lh/…` elsewhere), removed afterwards (one user per machine in this version; see the README).
 Verdict reuse (2.1):
 - `verdict pass` reuses the stored pass when its key is unchanged and the pass is anchored in the audit trail, and runs fresh otherwise; `verdict pass --fresh` forces a run.
+Scoped red gate:
+- With `test_cmd_files` in the task config (the test command with a `{files}` argument, e.g. `["python3", "-m", "pytest", "-q", "{files}"]`, or for node `["node", "--test", "--test-reporter=junit", "--test-reporter-destination=<junit_path>", "{files}"]` with `junit_arg` empty), `redgate` runs only the task's own test files (a test reading a changed data file, or in a file `test_globs` doesn't match, gets no passes-on-stubs check there); every refusal still applies, and `verify` still runs the full suite and requires every test that passed before the task to pass. `metrics` counts the scoped run as `targeted`. Without it, the red gate runs the full suite.
 Guard speed (2.1.1):
 - The session start records the Python interpreter once, so the guard and the CLI skip the version probe on every call; a plain `Read` is decided in the shell without starting Python. Guard decisions are unchanged.
 Fewer questions, fewer review rounds:

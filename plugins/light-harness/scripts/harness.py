@@ -153,6 +153,8 @@ DEFAULT_CONFIG = {
     "probe_timeout": 600,   # seconds before a saved probe counts as broken
     "suite_timeout": 3600,  # seconds before a suite run is killed and its gate fails (exit 124)
 }
+# Optional, with no default (so it is absent from DEFAULT_CONFIG): "test_cmd_files", the test command with a
+# "{files}" argument. When set, the red gate runs only the task's own test files (issue #31; scoped_cmd).
 PARALLEL_MAX = 4
 
 
@@ -545,18 +547,23 @@ def task_test_files(cfg, base=None) -> list[str]:
     return [f for f in tests if f in changed]
 
 
+# Path listings use -z: without it git C-quotes a name with non-ASCII bytes (core.quotepath, on by default),
+# and `"tests/t\303\251st.py"` would match no glob and be no test file at all.
+def untracked_files() -> list[str]:
+    return [f for f in git("ls-files", "-z", "--others", "--exclude-standard").split("\0") if f]
+
+
 def changed_files(base: str) -> list[str]:
-    tracked = git("diff", "--name-only", base).splitlines()
-    untracked = git("ls-files", "--others", "--exclude-standard").splitlines()
-    return sorted({f for f in tracked + untracked if f})
+    tracked = git("diff", "--name-only", "-z", base).split("\0")
+    return sorted({f for f in tracked + untracked_files() if f})
 
 
 def all_files() -> list[str]:
-    return [f for f in git("ls-files", "-co", "--exclude-standard").splitlines() if f]
+    return [f for f in git("ls-files", "-z", "-co", "--exclude-standard").split("\0") if f]
 
 
 def added_lines(base: str, path: str) -> list[str]:
-    if path in git("ls-files", "--others", "--exclude-standard").splitlines():
+    if path in untracked_files():
         try:
             return (ROOT / path).read_text(encoding=UTF8, errors="ignore").splitlines()
         except (IsADirectoryError, FileNotFoundError):
@@ -2650,6 +2657,12 @@ def check_plan(text: str) -> list[str]:
     missing = [a for a in acs(text) if not re.search(rf"\b{a}\b", plan_refs)]
     if missing:
         p.append(f"ACs not covered by §8.3 steps / §8.4 test strategy: {', '.join(missing)}")
+    try:
+        cmd_files_problem = test_cmd_files_problem(load_config())
+    except (OSError, ValueError, TypeError, AttributeError):  # an unreadable config fails elsewhere, as before
+        cmd_files_problem = None
+    if cmd_files_problem:
+        p.append(cmd_files_problem)
     return p + sweep_plan_problems(text) + level_problems(text) + small_plan_problems(text) + failsafe_problems(text)
 
 
@@ -2921,8 +2934,16 @@ def test_files(cfg) -> list[str]:
     return [f for f in all_files() if matches(f, cfg["test_globs"]) and not matches(f, cfg["always_allowed"])]
 
 
-def run_tests(cfg):
-    cmd = list(cfg["test_cmd"])
+def run_tests(cfg, files=None):
+    """Run the test command and read its JUnit report: (rc, out, {id: outcome}). With `files` (paths
+    relative to the task folder, or absolute), the command is `test_cmd_files` with its `{files}` argument
+    replaced by one argument per file (issue #31); otherwise `test_cmd`."""
+    if files is None:
+        cmd = list(cfg["test_cmd"])
+    else:
+        cmd = []
+        for a in cfg["test_cmd_files"]:
+            cmd.extend(files if a == "{files}" else [a])
     if any(isinstance(a, str) and "{concurrency}" in a for a in cmd):
         n = str(concurrency())
         cmd = [a.replace("{concurrency}", n) if isinstance(a, str) else a for a in cmd]
@@ -2961,8 +2982,9 @@ def record_suite_run(gate: str, *, duration_s, result: str | None, cache: str | 
                      key: str | None = None, scope: str = "full", env_failures: int = 0,
                      slots=None, running=None, load_avg=None, wait_s=None) -> None:
     """Append one suite-run record (`suite` event, for `metrics`). Best effort: never raises, prints
-    nothing, so recording can't change a gate's outcome. `scope` and `env_failures` are fixed for now and
-    exist for targeted runs and environment-failure detection (#12). `slots`, `running`, `load_avg` and
+    nothing, so recording can't change a gate's outcome. `scope` is "full", or "targeted" for a red gate
+    scoped to the task's test files (#31); `env_failures` is fixed for now and exists for environment-failure
+    detection (#12). `slots`, `running`, `load_avg` and
     `wait_s` describe the machine's load when the run took its slot (None, and so left out, when no slot
     was taken)."""
     try:
@@ -2981,7 +3003,7 @@ def suite_result(rc) -> str | None:
 
 
 @contextlib.contextmanager
-def suite_timer(gate: str, cache: str | None = None, key: str | None = None):
+def suite_timer(gate: str, cache: str | None = None, key: str | None = None, scope: str = "full"):
     """Times its body with time.monotonic() (never negative, unlike the wall clock) and records one suite
     run on exit; the body sets run["rc"]. Time spent waiting for a run slot isn't suite time. Ctrl-C is
     recorded as `interrupted` with the time so far and a suite timeout as `timeout`, then re-raised; any
@@ -3000,19 +3022,21 @@ def suite_timer(gate: str, cache: str | None = None, key: str | None = None):
     try:
         yield run
     except KeyboardInterrupt:
-        record_suite_run(gate, duration_s=took(), result="interrupted", cache=cache, key=key, **load())
+        record_suite_run(gate, duration_s=took(), result="interrupted", cache=cache, key=key, scope=scope, **load())
         raise
     except SuiteTimeout:
-        record_suite_run(gate, duration_s=took(), result="timeout", cache=cache, key=key, **load())
+        record_suite_run(gate, duration_s=took(), result="timeout", cache=cache, key=key, scope=scope, **load())
         raise
-    record_suite_run(gate, duration_s=took(), result=suite_result(run.get("rc")), cache=cache, key=key, **load())
+    record_suite_run(gate, duration_s=took(), result=suite_result(run.get("rc")), cache=cache, key=key, scope=scope,
+                     **load())
 
 
-def run_suite(cfg: dict, gate: str) -> tuple[int, str, dict]:
+def run_suite(cfg: dict, gate: str, files=None, scope=None) -> tuple[int, str, dict]:
     """run_tests(cfg) inside suite_timer(gate), for gates that run the test command alone (redgate,
-    baseline); returns run_tests's tuple unchanged."""
-    with suite_timer(gate) as run:
-        ret = run_tests(cfg)
+    baseline); returns run_tests's tuple unchanged. With `files`, runs only those (see run_tests); `scope`
+    is what the suite-run record says (default "full")."""
+    with suite_timer(gate, scope=scope or "full") as run:
+        ret = run_tests(cfg) if files is None else run_tests(cfg, files)
         run["rc"] = ret[0]
     return ret
 
@@ -3437,14 +3461,18 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
             info.append(f"Green gate: test suite passed ({len(results) or '?'} tests{reused})")
         rg_meta = json.loads(state_file(rg_state, "redgate.json") or "{}")
         if results:
-            for name in rg_meta.get("tests", []):
+            # Every red-gate test and every test that passed before the task (the baseline) must run and
+            # pass, so deleting, skipping or breaking an existing test fails whichever way the red gate ran.
+            rg_ids = set(rg_meta.get("tests", []))
+            for name in sorted(rg_ids | (baseline_tests() or set())):
+                what = "red-gate test" if name in rg_ids else "existing test (passed before this task)"
                 outcome = results.get(name)
                 if outcome is None:
                     green = False
-                    fails.append(f"Green gate: red-gate test no longer runs: {name}")
+                    fails.append(f"Green gate: {what} no longer runs: {name}")
                 elif outcome != "passed":
                     green = False
-                    fails.append(f"Green gate: red-gate test is {outcome}: {name}")
+                    fails.append(f"Green gate: {what} is {outcome}: {name}")
 
         # 2b. saved probes: every sweep a reviewer saved still passes (run from the audit-trail copy)
         failing = []
@@ -4377,8 +4405,16 @@ def raised_timeouts() -> list[str]:
 
 def parallel_runner_warning(cfg: dict) -> str | None:
     """A warning when test_cmd's runner runs test files in parallel by default and test_cmd has no
-    `{concurrency}` (BR-10); None when it has one, runs serially, or isn't a known runner."""
-    cmd = cfg.get("test_cmd", DEFAULT_CONFIG["test_cmd"])
+    `{concurrency}` (BR-10); None when it has one, runs serially, or isn't a known runner. A well-formed
+    `test_cmd_files` (#31) is checked the same way, its warning following test_cmd's."""
+    warns = [w for w in (_runner_warning(cfg.get("test_cmd", DEFAULT_CONFIG["test_cmd"]), "test_cmd"),
+                         _runner_warning(cfg.get("test_cmd_files"), "test_cmd_files")
+                         if cfg.get("test_cmd_files") is not None and not test_cmd_files_problem(cfg) else None)
+             if w]
+    return " ".join(warns) or None
+
+
+def _runner_warning(cmd, key: str) -> str | None:
     if not isinstance(cmd, list):
         return None
     items = [str(x) for x in cmd]
@@ -4414,9 +4450,9 @@ def parallel_runner_warning(cfg: dict) -> str | None:
         form = "--maxWorkers={concurrency}"
     else:
         return None
-    return (f"test_cmd runs {runner}, which runs test files in parallel, and has no {CONC}: "
+    return (f"{key} runs {runner}, which runs test files in parallel, and has no {CONC}: "
             f"`lightharness.slots` limits how many suite runs share the machine, not how many test files "
-            f"run at once inside one run. Add `{form}` to test_cmd to cap it.")
+            f"run at once inside one run. Add `{form}` to {key} to cap it.")
 
 
 def print_runner_warning(cfg: dict) -> None:
@@ -4484,6 +4520,43 @@ def cmd_amend_config(args):
     print("✓ Config amended. The plan approval and the red gate still hold; run `verify`.")
 
 
+TEST_CMD_FILES_PROBLEM = ("test_cmd_files must be a list of strings with a \"{files}\" argument, e.g. "
+                         "[\"python3\", \"-m\", \"pytest\", \"-q\", \"{files}\"]")
+
+
+def test_cmd_files_problem(cfg) -> str | None:
+    """Why `test_cmd_files` is malformed, or None when it is absent or well formed (#31). The plan gate
+    checks it, so a typo such as `--files={files}` is caught before approval, and the red gate again."""
+    c = cfg.get("test_cmd_files")
+    if c is None or (isinstance(c, list) and c and all(isinstance(a, str) for a in c) and "{files}" in c):
+        return None
+    return TEST_CMD_FILES_PROBLEM
+
+
+def scoped_cmd(cfg) -> bool:
+    """True when the config has `test_cmd_files` (#31): the red gate then runs only the task's test files.
+    It must be a list of strings with a `{files}` argument, or the red gate refuses to run."""
+    problem = test_cmd_files_problem(cfg)
+    if problem:
+        die(problem)
+    return cfg.get("test_cmd_files") is not None
+
+
+def scoped_run_files(cfg, mine: list[str]) -> tuple[list[str], str | None]:
+    """The task test files the scoped red gate passes to the runner (#31): its code files, not data files
+    such as fixtures. An empty list means the full suite: always without `test_cmd_files` (reason None);
+    with it, when no code file is left or a path still came back quoted by git (a safety net: such a name
+    would be no file to the runner), with the reason to print."""
+    if not scoped_cmd(cfg):
+        return [], None
+    if any(f.startswith('"') for f in mine):
+        return [], "test_cmd_files is set, but a changed path came back quoted by git: running the full suite"
+    files = [f for f in mine if Path(f).suffix.lower() in CODE_EXT]
+    if not files:
+        return [], "test_cmd_files is set, but this task changed no test code files: running the full suite"
+    return files, None
+
+
 def cmd_redgate(args):
     cfg = load_config()
     text = contract()
@@ -4513,8 +4586,25 @@ def cmd_redgate(args):
             + ", ".join(f"{b} [{specs[b]['kind']}]" for b in unswept)
             + ". Write the sweep from the §8.4 entry and tag it with `BR-n [sweep]` in its docstring or title.")
     preserve = [b for b, s in specs.items() if s["kind"] == "Preservation"]
+    # With test_cmd_files, only this task's test files run (#31): its code files, not data files such as
+    # fixtures under tests/. verify still runs the whole suite. Without a recorded baseline the red gate
+    # can't tell existing tests from new ones in a changed file, so it runs the whole suite as before.
+    run_files, why = scoped_run_files(cfg, mine)
+    if why:
+        print(why)
+    baseline = baseline_tests()
+    if run_files and baseline is None:
+        print("test_cmd_files is set, but no baseline recorded for this task: running the full suite")
+        run_files = []
+    scoped = bool(run_files)
+    baseline = baseline or set()
+    unpassed = [f for f in mine if f not in run_files] if scoped else []
+    if unpassed:
+        print("Changed test files not passed to the runner (not code files): " + ", ".join(unpassed)
+              + ". Tests that read them get no passes-on-stubs check here; verify runs the full suite.")
     print_runner_warning(cfg)
-    rc, out, results = run_suite(cfg, "redgate")
+    rc, out, results = (run_suite(cfg, "redgate", files=run_files, scope="targeted") if scoped
+                        else run_suite(cfg, "redgate"))
     if rc == 0:
         die("tests PASS before implementation — they don't prove anything yet. "
             "The test-author must write tests that fail against the stubs.")
@@ -4523,7 +4613,7 @@ def cmd_redgate(args):
             f"exist so tests import and fail on assertions.\n{tail(out)}")
     # Tests that passed before this task (earlier tasks, existing code) are expected to pass;
     # only this task's new tests must fail against the stubs.
-    existing = (baseline_tests() or set()) & set(results)
+    existing = baseline & set(results)
     passing = sorted(n for n, o in results.items() if o == "passed" and n not in existing)
     # A Preservation sweep compares the new code with the base outcomes, so it passes on stubs that keep
     # the base code. It is recognised by its tag (`BR-n [sweep]` for a Preservation rule, on that test in
@@ -4545,12 +4635,17 @@ def cmd_redgate(args):
             + ("\nA Preservation sweep that passes on stubs keeping the base code is accepted without it when "
                "the test's own name contains `sweep` and its docstring or title holds `BR-n [sweep]` for a "
                "[Preservation] rule." if preserve else ""))
-    meta = {"tests": sorted(results), "existing": sorted(existing), "passing_at_red": passing,
-            "passing_sweeps": sweeps, "allow_passing": args.allow_passing, "base": snap_of(base[1]) if base else None,
-            "plan_hash": plan_hash(text), "when": now()}
+    # A scoped run sees only this task's files, so the ids verify requires are the baseline's plus its own.
+    meta = {"tests": sorted(baseline | set(results)) if scoped else sorted(results), "existing": sorted(existing),
+            "passing_at_red": passing, "passing_sweeps": sweeps, "allow_passing": args.allow_passing,
+            "base": snap_of(base[1]) if base else None, "plan_hash": plan_hash(text), "when": now()}
+    if scoped:
+        meta.update(mode="scoped", files=run_files)
     new_count = len(results) - len(existing)
     lines = [f"**Passed** {now()} — {new_count if results else '?'} new tests, all failing against stubs"
              + (f" apart from {len(sweeps)} Preservation sweep(s)." if sweeps else "."),
+             "- Mode: " + (f"scoped to {len(run_files)} task test file{'' if len(run_files) == 1 else 's'}" if scoped
+                           else "full suite"),
              f"- Test files locked: {', '.join(tests)}",
              f"- ACs covered: {', '.join(acs(text))}"]
     if existing:
