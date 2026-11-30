@@ -9,6 +9,7 @@ The sweep toy differs from lh_toy's in three ways:
 - §2 holds `BR-1 [Invariant]` (with its four parts) and §8.4 its `BR-1 [sweep]` entry, so the red gate needs
   a `BR-1 [sweep]`-tagged test;
 - a test that raises an exception class named `Skipped` is reported as skipped (exit 0, junit `<skipped/>`);
+- with `LHT_FILES_NO_JUNIT` set it writes no junit file (a reporter left out of `test_cmd_files`);
 - the sweep (`SWEEP`, written to `.light-harness/sweeps/test_br1_sweep.py` by the tests) appends a line to
   the file named by `LHT_SWEEP_LOG` each time it runs (the run counter, outside the repo), and fails when
   `LHT_SWEEP_FAIL` is set.
@@ -72,7 +73,7 @@ def main(argv):
     counts = [(k, sum(c[2] == k for c in cases)) for k in ("passed", "failed", "skipped")]
     print("toy-files: " + ", ".join("%d %s" % (v, k) for k, v in counts) + ", %d errors" % len(errors))
     rc = 2 if errors else 5 if not cases else 1 if dict(counts)["failed"] else 0
-    if junit and not errors:
+    if junit and not errors and not os.environ.get("LHT_FILES_NO_JUNIT"):
         with open(junit, "w", encoding="utf-8") as fh:
             fh.write('<?xml version="1.0" encoding="utf-8"?>\n<testsuites><testsuite name="toy-files">')
             for mod, fn, outcome, msg in cases:
