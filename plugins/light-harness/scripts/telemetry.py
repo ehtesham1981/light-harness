@@ -503,9 +503,15 @@ def suite_figures(ev: list[dict]) -> dict:
     hits = sum(e.get("cache") == "hit" for e in suites)
     misses = sum(e.get("cache") == "miss" for e in suites)
     runs = [e for e in suites if e.get("cache") != "hit"]
-    return {"suite_runs": len(runs), "cache_hits": hits, "cache_misses": misses,
-            "cache_hit_rate": hits / (hits + misses) if hits + misses else None,
-            "suite_minutes": _finite_sum(_suite_seconds(e.get("duration_s")) for e in runs) / 60}
+    out = {"suite_runs": len(runs), "cache_hits": hits, "cache_misses": misses,
+           "cache_hit_rate": hits / (hits + misses) if hits + misses else None,
+           "suite_minutes": _finite_sum(_suite_seconds(e.get("duration_s")) for e in runs) / 60}
+    # Runs of only the task's own test files (a scoped red gate, #31), counted within suite_runs. Left out
+    # when there are none, so tasks without them show and export exactly what they did before.
+    targeted = sum(e.get("scope") == "targeted" for e in runs)
+    if targeted:
+        out["targeted_runs"] = targeted
+    return out
 
 
 LOAD_FIELDS = ("slots", "running", "load_avg", "wait_s")
@@ -717,6 +723,9 @@ def kpis(trails: dict, finished: set, events: list[dict], now: float | None = No
     summary.update(suite_runs=sum(t["suite_runs"] for t in vals), cache_hits=hits, cache_misses=misses,
                    cache_hit_rate=hits / (hits + misses) if hits + misses else None,
                    suite_minutes=_finite_sum(t["suite_minutes"] for t in vals))
+    targeted = sum(t.get("targeted_runs", 0) for t in vals)
+    if targeted:
+        summary["targeted_runs"] = targeted
     load = load_figures(events)
     if load is not None:
         summary["suite_load"] = load
@@ -759,7 +768,8 @@ def _minutes(m) -> str:
 
 
 def _suite_line(x) -> str:
-    return f"{x['suite_runs']} · cache hit rate {_rate(x['cache_hit_rate'])} · suite minutes {_minutes(x['suite_minutes'])}"
+    runs = f"{x['suite_runs']} ({x['targeted_runs']} targeted)" if x.get("targeted_runs") else f"{x['suite_runs']}"
+    return f"{runs} · cache hit rate {_rate(x['cache_hit_rate'])} · suite minutes {_minutes(x['suite_minutes'])}"
 
 
 def _load_line(x) -> str:
