@@ -2677,8 +2677,18 @@ def test_files(cfg) -> list[str]:
     return [f for f in all_files() if matches(f, cfg["test_globs"]) and not matches(f, cfg["always_allowed"])]
 
 
-def run_tests(cfg):
-    cmd = list(cfg["test_cmd"])
+def run_tests(cfg, files=None):
+    """Run the suite (`test_cmd`), or, given `files`, only those test files with `test_cmd_files`, whose
+    `{files}` element expands to one argv element per path (ROOT-relative or absolute)."""
+    if files is None:
+        cmd = list(cfg["test_cmd"])
+    else:
+        # step 0: minimal local version of the #31 interface (dropped when rebasing onto #31)
+        if not cfg.get("test_cmd_files"):
+            die(f"running chosen test files needs `test_cmd_files` in {LIVE}/config.json")
+        cmd = []
+        for a in cfg["test_cmd_files"]:
+            cmd += [str(f) for f in files] if a == "{files}" else [a]
     if any(isinstance(a, str) and "{concurrency}" in a for a in cmd):
         n = str(concurrency())
         cmd = [a.replace("{concurrency}", n) if isinstance(a, str) else a for a in cmd]
@@ -2737,7 +2747,7 @@ def suite_result(rc) -> str | None:
 
 
 @contextlib.contextmanager
-def suite_timer(gate: str, cache: str | None = None, key: str | None = None):
+def suite_timer(gate: str, cache: str | None = None, key: str | None = None, scope: str | None = None):
     """Times its body with time.monotonic() (never negative, unlike the wall clock) and records one suite
     run on exit; the body sets run["rc"]. Time spent waiting for a run slot isn't suite time. Ctrl-C is
     recorded as `interrupted` with the time so far and a suite timeout as `timeout`, then re-raised; any
@@ -2751,7 +2761,10 @@ def suite_timer(gate: str, cache: str | None = None, key: str | None = None):
         return round(max(0.0, time.monotonic() - t0 - (RUN_LOAD.get("wait_s") or 0)), 3)
 
     def load():
-        return {k: RUN_LOAD.get(k) for k in ("slots", "running", "load_avg", "wait_s")}
+        d = {k: RUN_LOAD.get(k) for k in ("slots", "running", "load_avg", "wait_s")}
+        if scope:
+            d["scope"] = scope
+        return d
 
     try:
         yield run
@@ -2764,11 +2777,11 @@ def suite_timer(gate: str, cache: str | None = None, key: str | None = None):
     record_suite_run(gate, duration_s=took(), result=suite_result(run.get("rc")), cache=cache, key=key, **load())
 
 
-def run_suite(cfg: dict, gate: str) -> tuple[int, str, dict]:
-    """run_tests(cfg) inside suite_timer(gate), for gates that run the test command alone (redgate,
-    baseline); returns run_tests's tuple unchanged."""
-    with suite_timer(gate) as run:
-        ret = run_tests(cfg)
+def run_suite(cfg: dict, gate: str, files=None, scope: str | None = None) -> tuple[int, str, dict]:
+    """run_tests(cfg, files) inside suite_timer(gate, scope=scope), for gates that run the test command
+    alone (redgate, baseline); returns run_tests's tuple unchanged."""
+    with suite_timer(gate, scope=scope) as run:
+        ret = run_tests(cfg) if files is None else run_tests(cfg, files=files)
         run["rc"] = ret[0]
     return ret
 
