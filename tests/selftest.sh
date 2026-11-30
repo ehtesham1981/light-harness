@@ -1017,7 +1017,7 @@ check 'evq "any(e.get(\"command\")==\"verdict\" and e.get(\"same_class_reopened\
 nok $H probe drop RV-1.1 --name X --reason y $X </dev/null      # human only
 check 'human "$H probe drop RV-1.1 --name \"Human Approver\" --reason \"checked by hand\" $X" "" && ! $H probe list $X | grep -q "RV-1.1" && $H log guardfix | grep -q "probe-dropped"' "a human couldn't drop a probe"
 
-check '$H status $X | grep -q "^Sweeps: .*BR-2 \[Preservation\].*up to 3 sweepers"' "status doesn't list the rules to sweep or the sweeper limit"
+check '$H status $X | grep -q "^Sweeps: .*BR-2 \[Preservation\].*sweepers run one at a time"' "status doesn't list the rules to sweep, or still offers sweepers at once (#37)"
 
 echo "A faster review: reused verify runs, parallel probes, baseline --out, sweeper (1.8.0)"
 check '[ "$($H version)" = 2.1.1 ] && grep -q "\"version\": \"2.1.1\"" "$PLUGIN/.claude-plugin/plugin.json" && grep -q "^version: 2.1.1" "$REPO/CITATION.cff"' "version is not 2.1.1 everywhere"
