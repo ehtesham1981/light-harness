@@ -375,7 +375,8 @@ def test_ac6_single_decision_point_verdict():
     """AC-6 AC-8 BR-1 BR-6 (R-2): cmd_verdict calls verify once as verify(fresh=args.fresh, require_anchor=True),
     has no fresh=True, and never decides reuse itself; in verify, reuse_anchored is called once, in an `if`
     whose test names require_anchor and whose only statement is `cache, hit = "miss", None` (a downgrade only);
-    anchor_reuse(key, results) is called once, as the statement right after store_reuse(...); load_reuse is
+    anchor_reuse(key, results, sweep_results) is called once, as the statement right after store_reuse(...) (issue
+    #37 added the sweep results, kept in their own field); load_reuse is
     still called only by verify_reuse_decision and reuse_report."""
     tree = ast.parse(HARNESS_SRC.read_text(encoding="utf-8"))
     fns = _functions(tree)
@@ -407,7 +408,7 @@ def test_ac6_single_decision_point_verdict():
         for i, st in enumerate(body):
             if isinstance(st, ast.Expr) and _calls_to(st, "store_reuse"):
                 follows.append(ast.dump(body[i + 1]) if i + 1 < len(body) else None)
-    assert follows == [ast.dump(ast.parse("anchor_reuse(key, results)").body[0])], follows
+    assert follows == [ast.dump(ast.parse("anchor_reuse(key, results, sweep_results)").body[0])], follows
 
     callers = {name for name, fn in fns.items() if _calls_to(fn, "load_reuse")}
     assert callers == {"verify_reuse_decision", "reuse_report"}, callers

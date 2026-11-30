@@ -139,15 +139,18 @@ def test_r3_1_entry_without_sweep_results_runs_again(base, tmp_path):
 # --- 2: renames -------------------------------------------------------------------------------------
 def test_r3_2_renamed_file_with_old_tag_accepted(base, tmp_path):
     """RV-37.17: the task renames tests/test_legacy.py (an earlier task's `BR-1 [sweep]` line in it) and adds an
-    untagged AC-1 test to it -> the red gate passes: the rename is followed, the old tag isn't "added"."""
+    untagged AC-1 test to it -> the red gate passes: the rename is followed, the old tag isn't "added".
+    The rename gives the file's earlier tests new ids, which pass on the stubs; that is the ordinary vacuous-pass
+    check, so the red gate runs with --allow-passing and only the tag check decides."""
     toy, task = R2.legacy_task(base, tmp_path)
     toy.git("mv", "tests/test_legacy.py", "tests/test_legacy_kept.py", cwd=task)
     p = task / "tests" / "test_legacy_kept.py"
     T.write(p, p.read_text(encoding="utf-8") + '\n\ndef test_next():\n    """AC-1"""\n'
                                                 '    from src.n import quad\n    assert quad(2) == 8\n')
     R2.commit(toy, "next tests", cwd=task)
-    rc, out = S.h_task(toy, "next", "redgate")
+    rc, out = S.h_task(toy, "next", "redgate", "--allow-passing", "renamed file: its earlier tests already pass")
     assert rc == 0, f"the red gate counted a renamed file's old [sweep] tag as added (exit {rc}):\n{out}"
+    assert "[sweep]" not in out, out
 
 
 def test_r3_2_readme_says_what_a_merge_does():

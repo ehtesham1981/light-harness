@@ -899,15 +899,31 @@ def in_suite_rules(text: str | None) -> set:
 
 
 def task_added_text(files, base=None) -> dict:
-    """{file: the lines this task added to it}, from the diff against the task's base (the whole file when
-    there is no task base, or for a file git doesn't track yet)."""
+    """{file: the lines this task added to it}, from the diff against the task's base, following renames (the
+    whole file when there is no task base, or for a file git doesn't track yet)."""
     base = base if base is not None else task_base_row()
+    renamed = {}
+    if base:  # a file renamed since the base (with or without edits): diff it against its old path
+        fields = git("diff", "-M", "--name-status", "-z", snap_of(base[1])).split("\0")
+        i = 0
+        while i < len(fields):
+            st = fields[i]
+            if st.startswith(("R", "C")) and i + 2 < len(fields):
+                renamed[fields[i + 2]] = fields[i + 1]
+                i += 3
+            else:
+                i += 2
     out = {}
     for f in files:
         if not (ROOT / f).is_file():
             continue
-        out[f] = "\n".join(added_lines(snap_of(base[1]), f)) if base else \
-            (ROOT / f).read_text(encoding=UTF8, errors="ignore")
+        if not base:
+            out[f] = (ROOT / f).read_text(encoding=UTF8, errors="ignore")
+        elif f in renamed:
+            diff = git("diff", "-U0", "-M", snap_of(base[1]), "--", renamed[f], f)
+            out[f] = "\n".join(l[1:] for l in diff.splitlines() if l.startswith("+") and not l.startswith("+++"))
+        else:
+            out[f] = "\n".join(added_lines(snap_of(base[1]), f))
     return out
 
 
@@ -3316,12 +3332,16 @@ def drop_reuse():
     reuse_file().unlink(missing_ok=True)
 
 
-def store_reuse(key: str, out: str, results: dict):
+def store_reuse(key: str, out: str, results: dict, sweep_results: dict | None = None):
+    """Store a passing run: the regression suite's `results`, and, for a task with sweeps, the sweep pass's
+    per-test results in their own field (`sweep_results`), so a reused pass is checked like a real one."""
     f = reuse_file()
     tmp = f.with_name(f".{f.name}.{os.getpid()}")
-    tmp.write_text(json.dumps({"key": key, "parts": LAST_REUSE_PARTS.get(key, {}), "result": "pass",
-                               "when": time.time(), "label": now(), "out": tail(out, 40),
-                               "results": results}), encoding=UTF8)
+    entry = {"key": key, "parts": LAST_REUSE_PARTS.get(key, {}), "result": "pass", "when": time.time(),
+             "label": now(), "out": tail(out, 40), "results": results}
+    if sweep_results is not None:
+        entry["sweep_results"] = sweep_results
+    tmp.write_text(json.dumps(entry), encoding=UTF8)
     os.replace(tmp, f)
 
 
@@ -3361,6 +3381,8 @@ def reuse_digest(entry: dict) -> str:
     """sha256 hex of the stored pass's key, result and results. When, label, output and per-part hashes are
     left out: they don't change what was verified, and an old pass on the same key is still the same pass."""
     body = {"key": entry.get("key"), "result": entry.get("result"), "results": entry.get("results")}
+    if entry.get("sweep_results") is not None:  # a task with sweeps: their results are anchored too
+        body["sweep_results"] = entry["sweep_results"]
     return hashlib.sha256(json.dumps(body, sort_keys=True).encode(UTF8)).hexdigest()
 
 
@@ -3377,13 +3399,13 @@ def trail_anchor() -> dict | None:
     return a if isinstance(a, dict) else None
 
 
-def anchor_reuse(key: str, results: dict) -> None:
+def anchor_reuse(key: str, results: dict, sweep_results: dict | None = None) -> None:
     """Record the pass just stored under `key` in the task's audit trail (refs the guard keeps agents from
     writing), so `verdict pass` can tell it from a cache file written by other means. Nothing is written when
     the newest trail commit already anchors the same pass. A failure here only costs the reuse: the next
     `verdict pass` runs fresh, so it never changes verify's outcome (errors and exits are swallowed)."""
     try:
-        digest = reuse_digest({"key": key, "result": "pass", "results": results})
+        digest = reuse_digest({"key": key, "result": "pass", "results": results, "sweep_results": sweep_results})
         old = trail_anchor()
         if not task_slug() or (old and old.get("digest") == digest):
             return
@@ -3506,13 +3528,16 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
         cache, hit = verify_reuse_decision(key, fresh)
         if hit and require_anchor and not reuse_anchored(hit):  # downgrade only: an unanchored hit runs
             cache, hit = "miss", None
+        if hit and sweeps and not isinstance(hit.get("sweep_results"), dict):
+            cache, hit = "miss", None  # stored before sweep results were kept: they can't be checked, so run
         LAST_VERIFY.update(cache=cache, key=key, label=hit.get("label", "?") if hit else None)
         gate = "review" if get_status(text) == "Review" else "verify"
-        reused, sweep_rc, leaked = "", 0, []
+        reused, sweep_rc, leaked, sresults = "", 0, [], {}
         if hit:
             with base_lock():
                 restore_aside()  # what a run would have done: put back copies a killed run left aside
             rc, out, results = 0, hit.get("out", ""), dict(hit.get("results") or {})
+            sresults = dict(hit.get("sweep_results") or {})
             LAST_RESULTS.clear()
             LAST_RESULTS.update(results)
             probe_runs = [(p, 0, "") for p in saved]
@@ -3527,7 +3552,7 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
                     probe_runs = run_probes(saved)
                     run["rc"] = rc
                 if sweeps:  # their own pass, after the regression suite; their results stay apart
-                    src, sout, _ = run_sweeps(cfg, gate, sweeps, cache, key)
+                    src, sout, sresults = run_sweeps(cfg, gate, sweeps, cache, key)
                     sweep_rc = src
                     if src:
                         fails.append(f"Green gate: sweeps failed (exit {src})\n```\n{tail(sout)}\n```")
@@ -3545,8 +3570,6 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
             fails.append(f"Green gate: test suite failed (exit {rc})\n```\n{tail(out)}\n```")
         else:
             info.append(f"Green gate: test suite passed ({len(results) or '?'} tests{reused})")
-        if sweeps and not sweep_rc:
-            info.append(f"Task sweeps: all {len(sweeps)} file(s) pass{reused}")
         if results:
             for name in rg_meta.get("tests", []):
                 outcome = results.get(name)
@@ -3556,6 +3579,17 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
                 elif outcome != "passed":
                     green = False
                     fails.append(f"Green gate: red-gate test is {outcome}: {name}")
+        # the sweep channel gets the same per-test checks, against its own results (a sweep that skips or
+        # stops running exits 0, so the exit code alone can't tell)
+        sweeps_ok = not sweep_rc
+        for name in rg_meta.get("sweep_tests", []):
+            outcome = sresults.get(name)
+            if outcome != "passed":
+                green = sweeps_ok = False
+                fails.append(f"Green gate: red-gate test no longer runs: {name}" if outcome is None
+                             else f"Green gate: red-gate test is {outcome}: {name}")
+        if sweeps and sweeps_ok:
+            info.append(f"Task sweeps: all {len(sweeps)} file(s) pass{reused}")
 
         # 2b. saved probes: every sweep a reviewer saved still passes (run from the audit-trail copy)
         failing = []
@@ -3575,9 +3609,10 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
             # in the audit trail, and `verdict pass` reuses only an anchored one, so a cache file written by
             # other means can't pass the final gate. Any other real run drops the stored one, so a failing
             # `verify --fresh` is never followed by a reused pass.
+            sweep_results = sresults if sweeps else None
             if green and not failing and reuse_key(cfg, probes(), rg_state, appr[1] if appr else "") == key:
-                store_reuse(key, out, results)
-                anchor_reuse(key, results)
+                store_reuse(key, out, results, sweep_results)
+                anchor_reuse(key, results, sweep_results)
             else:
                 drop_reuse()
 
@@ -4695,6 +4730,8 @@ def cmd_redgate(args):
             "plan_hash": plan_hash(text), "when": now()}
     if snap:
         meta["sweeps"] = snap
+    if sweeps:  # checked one by one at verify, apart from `tests` (never in `tests`, `existing` or a baseline)
+        meta["sweep_tests"] = sorted(sresults)
     new_count = len(results) - len(existing) + len(sresults)
     lines = [f"**Passed** {now()} — {new_count if results else '?'} new tests, all failing against stubs"
              + (f" apart from {len(passing_sweeps)} Preservation sweep(s)." if passing_sweeps else "."),
