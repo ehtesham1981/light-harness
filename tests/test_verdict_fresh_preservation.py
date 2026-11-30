@@ -8,6 +8,11 @@ Allowed changes (BR-7, Q-10): the §11.4 line `Suite and probes: fresh run`, and
 (`harness: verify-pass …`) when the passing run's digest is new. Both are taken out of the current side before
 comparing; the anchor commits are checked on their own: exactly one in a passing cell whose tree changed, none in
 a passing cell with an unchanged tree (the Review verify already anchored the same digest), none in a failing cell.
+
+Issue #37 (rule 3): `verdict pass` now refuses while a saved probe is neither promoted to a regression test nor
+waived. In the cells with a probe, a human waives it (`probe waive RV-1.1`) after the cell is prepared and before
+`verdict pass --fresh`; the waiver is outside the reuse key and the observed trail subjects (they start at the
+verdict), so it changes nothing else that is compared. (Rule 4 doesn't touch these cells: they all run `--fresh`.)
 """
 from __future__ import annotations
 
@@ -41,6 +46,8 @@ def template(tmp_path_factory) -> VL.Lab:
 
 def _run(template: VL.Lab, dest: Path, cell: dict) -> dict:
     lab = VS.prepare(template, dest, cell)
+    if cell["probes"] != "none":  # issue #37 rule 3: an unkept probe refuses PASS (see the module docstring)
+        lab.human_ok("probe", "waive", "RV-1.1", "--reason", "issue #37: not kept")
     obs = VS.observe(lab, ("--fresh",))
     VL.rmtree(lab.root)
     return obs

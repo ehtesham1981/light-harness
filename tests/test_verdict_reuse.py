@@ -8,6 +8,13 @@ AC-3's BR-7 [sweep] is in test_verdict_fresh_preservation.py.)
 End-to-end tests drive a COPY of plugins/light-harness against a toy repo in pytest's tmp_path (see
 tests/verdict_lab.py). "Runs" = the toy suite's run counter delta, "probe runs" = the toy probes' counter
 delta. The §11.4 line is `Suite and probes: reused verify <label> (key <12 hex>)` or `... fresh run`.
+
+Issue #37 changed two things here, and these tests follow it (documented allowed differences):
+- Rule 4 (review is final): a plain `verdict pass` whose key changed, or whose stored pass isn't anchored, now
+  REFUSES without running anything (status stays Review, no suite event) instead of running fresh. `--fresh`
+  still runs, as before. The tests that expected a fresh run on a miss now expect that refusal.
+- Rule 3: `verdict pass` refuses while a saved probe is neither promoted nor waived, so a probe saved here is
+  waived by a human right after it is saved (`waive()`); the waiver is outside the reuse key.
 """
 from __future__ import annotations
 
@@ -29,6 +36,9 @@ if str(HERE) not in sys.path:
 
 import verdict_lab as VL  # noqa: E402
 from verdict_lab import IMPL2, SLUG, WRONG, source_lines  # noqa: E402
+
+STALE = "PASS refused: there is no passing `light-harness verify` on exactly this tree"
+UNKEPT = "not promoted or waived"
 
 TASK_DIR = HERE.parent
 SCRIPTS = TASK_DIR / "plugins" / "light-harness" / "scripts"
@@ -74,6 +84,7 @@ def review_ready(lab: VL.Lab, probe: bool = False, resolve: bool = True) -> dict
     [the reviewer's §11 edits]. Returns the stored entry."""
     if probe:
         lab.probe_add("RV-1")
+        waive(lab, "RV-1.1")
     rc, out, ran = lab.verify()
     assert rc == 0 and ran == 1, f"the first verify ran the suite {ran}x (exit {rc}):\n{out}"
     e = lab.entry()
@@ -84,6 +95,19 @@ def review_ready(lab: VL.Lab, probe: bool = False, resolve: bool = True) -> dict
     if resolve:
         lab.resolve_review()
     return e
+
+
+def waive(lab: VL.Lab, pid: str) -> None:
+    """Issue #37 rule 3: a human waives a saved probe (outside the reuse key), so it doesn't refuse PASS."""
+    lab.human_ok("probe", "waive", pid, "--reason", "issue #37: not kept")
+
+
+def refused_stale(lab: VL.Lab, r: dict) -> None:
+    """Issue #37 rule 4: a plain `verdict pass` with no reusable anchored pass refuses and runs nothing."""
+    assert r["rc"] == 1 and STALE in r["out"], r["out"]
+    assert (r["runs"], r["probe_runs"], r["suites"]) == (0, 0, []), r["out"]
+    assert lab.stage() == "Review" and lab.block("verdict") == "_Pending._"
+    assert not any(s.startswith("harness: verdict") for s in lab.trail_subjects())
 
 
 def reused_line(e: dict) -> str:
@@ -177,27 +201,37 @@ def test_ac1_ex4_reuse_of_reuse(lab):
 
 # --- AC-2 -------------------------------------------------------------------------------------------
 def test_ac2_ex2_tracked_edit_runs_fresh(lab):
-    """AC-2 EX-2 BR-2 BR-3 (Q-6): a same-behaviour edit of src/t.py after Review -> one suite run, PASS,
-    `Suite and probes: fresh run`, suite event ("review", "miss", "pass"), command event not reused."""
+    """AC-2 EX-2 BR-2 BR-3 (Q-6), as changed by issue #37 rule 4: a same-behaviour edit of src/t.py after Review
+    -> plain `verdict pass` refuses and runs nothing; after a new `verify` (one run, a miss) it reuses that pass
+    (0 runs, hit, Done)."""
     review_ready(lab)
     lab.code(IMPL2)
     r = lab.verdict("pass")
-    assert r["rc"] == 0 and r["runs"] == 1, r["out"]
-    assert source_lines(lab.block("verdict")) == ["fresh run"]
-    assert caches(r) == [("review", "miss", "pass")]
-    assert lab.command_events("verdict")[-1].get("reused") is False
+    refused_stale(lab, r)
+    rc, out, ran = lab.verify()
+    assert rc == 0 and ran == 1, out
+    r = lab.verdict("pass")
+    assert r["rc"] == 0 and r["runs"] == 0, r["out"]
+    assert caches(r) == [("review", "hit", "pass")]
+    assert lab.command_events("verdict")[-1].get("reused") is True
     assert lab.stage() == "Done"
 
 
 def test_ac2_reviewer_probe_forces_fresh(lab):
-    """AC-2 BR-2: a probe the reviewer saves in Review changes the key -> the suite and the probe run, `fresh run`."""
+    """AC-2 BR-2, as changed by issue #37: a probe the reviewer saves in Review first refuses PASS as unkept
+    (rule 3); once waived it still changed the key, so a plain `verdict pass` refuses and runs nothing (rule 4);
+    `verdict pass --fresh` runs the suite and the probe, `fresh run`."""
     review_ready(lab)
     lab.probe_add("RV-2", note="reviewer")
     r = lab.verdict("pass")
+    assert r["rc"] == 1 and UNKEPT in r["out"] and r["runs"] == 0, r["out"]
+    waive(lab, "RV-2.1")
+    refused_stale(lab, lab.verdict("pass"))
+    r = lab.verdict("pass", "--fresh")
     assert r["rc"] == 0, r["out"]
     assert (r["runs"], r["probe_runs"]) == (1, 1), r["out"]
     assert source_lines(lab.block("verdict")) == ["fresh run"]
-    assert caches(r) == [("review", "miss", "pass")]
+    assert caches(r) == [("review", "bypass", "pass")]
 
 
 # --- AC-3 -------------------------------------------------------------------------------------------
@@ -235,14 +269,15 @@ def test_ac3_fail_fresh_refused(lab):
 
 # --- AC-4 -------------------------------------------------------------------------------------------
 def test_ac4_ex6_changed_key_failing_run_refused(lab, tmp_path):
-    """AC-4 EX-6 BR-2 (Q-6): src/t.py set to wrong code after Review -> `verdict pass` runs once and is refused
-    (exit 1, the message, status Review, §11.4 still pending, no verdict commit; event miss/fail); the same
-    with `--fresh` (event bypass/fail); and on an unchanged tree with a stored pass, `--fresh` with the
-    outside fail switch on is refused too."""
+    """AC-4 EX-6 BR-2 (Q-6): src/t.py set to wrong code after Review -> a plain `verdict pass` is refused without
+    running (issue #37 rule 4); with `--fresh` it runs once and is refused (exit 1, the message, status Review,
+    §11.4 still pending, no verdict commit; event bypass/fail); and on an unchanged tree with a stored pass,
+    `--fresh` with the outside fail switch on is refused too."""
     review_ready(lab)
     sibling = lab.clone(tmp_path / "sibling")
     lab.code(WRONG)
-    for flags, cache in (((), "miss"), (("--fresh",), "bypass")):
+    refused_stale(lab, lab.verdict("pass"))
+    for flags, cache in ((("--fresh",), "bypass"),):
         r = lab.verdict("pass", *flags)
         assert r["rc"] == 1 and REFUSED in r["out"], r["out"]
         assert r["runs"] == 1, f"{flags}: {r['runs']} runs"
@@ -261,8 +296,8 @@ def test_ac4_ex6_changed_key_failing_run_refused(lab, tmp_path):
 # --- AC-5 -------------------------------------------------------------------------------------------
 def test_ac5_metrics_counts_reuse_as_hit(lab, tmp_path):
     """AC-5 BR-4 (Q-6): a reused verdict is one more cache hit and no suite run (suite minutes unchanged);
-    a key-changed verdict is one more run and one more miss; `--fresh` is one more run (bypass), with
-    hits, misses and the hit rate unchanged."""
+    a key-changed verdict is refused without a run or a reuse decision (issue #37 rule 4: hits, misses and
+    runs unchanged); `--fresh` is one more run (bypass), with hits, misses and the hit rate unchanged."""
     review_ready(lab)
     changed = lab.clone(tmp_path / "changed")
     forced = lab.clone(tmp_path / "forced")
@@ -280,9 +315,9 @@ def test_ac5_metrics_counts_reuse_as_hit(lab, tmp_path):
     m0 = changed.metrics()
     r = changed.verdict("pass")
     m1 = changed.metrics()
-    assert r["rc"] == 0 and caches(r) == [("review", "miss", "pass")], r["out"]
+    refused_stale(changed, r)
     assert (m1["cache_hits"], m1["cache_misses"], m1["suite_runs"]) == \
-        (m0["cache_hits"], m0["cache_misses"] + 1, m0["suite_runs"] + 1), (m0, m1)
+        (m0["cache_hits"], m0["cache_misses"], m0["suite_runs"]), (m0, m1)
 
     m0 = forced.metrics()
     r = forced.verdict("pass", "--fresh")
@@ -312,8 +347,8 @@ BANNED = [r"verdict pass`?\**[^.|\n]{0,80}?\b(never reus\w*|always (runs?|does|r
 
 @pytest.mark.parametrize("doc", DOCS)
 def test_ac6_docs_describe_verdict_reuse(doc):
-    """AC-6: the doc says `verdict pass` reuses the stored verify pass when the reuse key is unchanged and runs
-    fresh otherwise (one line naming verdict pass, reuse, the key and fresh/otherwise), names
+    """AC-6: the doc says `verdict pass` reuses the stored verify pass when the reuse key is unchanged and, since
+    issue #37, refuses otherwise (one line naming verdict pass, reuse, the key and fresh/otherwise), names
     `verdict pass --fresh`, and no longer says it always runs / never reuses / never trusts a stored run."""
     text = (TASK_DIR / doc).read_text(encoding="utf-8")
     assert re.search(r"verdict pass[^\n.]{0,40}?--fresh", text), f"{doc} doesn't name `verdict pass --fresh`"
@@ -410,8 +445,9 @@ def test_ac8_reuse_digest_fields(seed):
 def test_ac8_ex7_forged_entry_runs_fresh(lab, tmp_path):
     """AC-8 EX-7 BR-1 BR-8 (Q-12): (1) after an anchored Review pass, a same-behaviour edit (new key K2) and a
     pass forged under K2 by a script importing harness.py: `status` shows it cached (#14 unchanged), but
-    `verdict pass` runs once, `fresh run`, event miss. (2) a pass forged under the current, anchored key with
-    one extra fake test (a digest the trail doesn't hold): also fresh."""
+    `verdict pass` doesn't reuse it: it refuses without running (issue #37 rule 4; before, it ran fresh).
+    (2) a pass forged under the current, anchored key with one extra fake test (a digest the trail doesn't
+    hold): also refused without a run."""
     e0 = review_ready(lab)
     sibling = lab.clone(tmp_path / "sibling")
 
@@ -420,17 +456,15 @@ def test_ac8_ex7_forged_entry_runs_fresh(lab, tmp_path):
     assert forged["key"] != e0["key"]
     assert lab.verify_line() == f"cached, key {forged['key'][:12]} (passed {forged['label']})"
     r = lab.verdict("pass")
-    assert r["rc"] == 0 and r["runs"] == 1, f"a forged pass was reused:\n{r['out']}"
-    assert source_lines(lab.block("verdict")) == ["fresh run"]
-    assert caches(r) == [("review", "miss", "pass")]
+    assert r["rc"] == 1 and r["runs"] == 0, f"a forged pass was reused:\n{r['out']}"
+    refused_stale(lab, r)
 
     forged = sibling.forge({**e0["results"], FAKE_ID: "passed"})
     assert forged["key"] == e0["key"]
     assert sibling.verify_line() == f"cached, key {e0['key'][:12]} (passed {forged['label']})"
     r = sibling.verdict("pass")
-    assert r["rc"] == 0 and r["runs"] == 1, f"a forged pass on the anchored key was reused:\n{r['out']}"
-    assert source_lines(sibling.block("verdict")) == ["fresh run"]
-    assert caches(r) == [("review", "miss", "pass")]
+    assert r["rc"] == 1 and r["runs"] == 0, f"a forged pass on the anchored key was reused:\n{r['out']}"
+    refused_stale(sibling, r)
 
 
 def test_ac8_real_run_anchors_without_changing_key(lab):
@@ -486,7 +520,8 @@ def test_ac8_real_run_anchors_without_changing_key(lab):
 def test_ac8_anchor_write_failure_is_safe(lab, tmp_path, kind):
     """AC-8 BR-8 (Q-13, R-13): a verify whose anchor write fails (record raises / SystemExit for verify-pass
     subjects) still passes with the same output as a normal verify on a sibling copy, keeps the cache file and
-    writes no anchor (the sibling writes one); the following `verdict pass` runs fresh."""
+    writes no anchor (the sibling writes one); the following `verdict pass` doesn't reuse the unanchored pass:
+    it refuses without running (issue #37 rule 4; before, it ran fresh)."""
     sibling = lab.clone(tmp_path / "sibling")
     rc, out, ran = lab.verify_failing_anchor(kind)
     assert rc == 0 and ran == 1, out
@@ -501,10 +536,7 @@ def test_ac8_anchor_write_failure_is_safe(lab, tmp_path, kind):
     lab.ok("set-status", "Review")
     assert lab.runs() == n
     lab.resolve_review()
-    r = lab.verdict("pass")
-    assert r["rc"] == 0 and r["runs"] == 1, r["out"]
-    assert source_lines(lab.block("verdict")) == ["fresh run"]
-    assert caches(r) == [("review", "miss", "pass")]
+    refused_stale(lab, lab.verdict("pass"))
 
 
 # --- BR-6 sweep -------------------------------------------------------------------------------------
@@ -544,6 +576,7 @@ def _setup(template: VL.Lab, dest: Path, change: str) -> tuple:
         lab.config.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
     elif change == "probe added":
         lab.probe_add("RV-2", note="sweep")
+        waive(lab, "RV-2.1")  # issue #37 rule 3; the waiver is outside the key
     elif change == "script hash":
         h = lab.scripts / "harness.py"
         h.write_bytes(h.read_bytes() + b"\n# a local edit (BR-6 sweep)\n")
@@ -575,9 +608,10 @@ def test_br6_sweep_verdict_reuse_iff_key_unchanged(template, tmp_path):
     """AC-2 AC-1 AC-8 BR-6 [sweep] BR-1 BR-2: full cross product, 3 stored states x 10 key changes x 2 trail
     anchors x 2 `--fresh` = 120 end-to-end `verdict pass` runs. Oracle, computed independently: reuse iff a
     passing run is stored, nothing in the key changed, its digest is anchored in the trail and no --fresh.
-    Reuse = 0 runs, `reused verify <C0 label> (key <C0 key[:12]>)`, event hit, Done; otherwise exactly 1 run,
-    event bypass (--fresh) or miss, `fresh run` and Done, except the config-value cells, which are refused by
-    anti-gaming as at base (1 run, no source line, status Review)."""
+    Reuse = 0 runs, `reused verify <C0 label> (key <C0 key[:12]>)`, event hit, Done; with --fresh exactly 1 run,
+    event bypass, `fresh run` and Done, except the config-value cells, which are refused by anti-gaming as at
+    base (1 run, no source line, status Review). Issue #37 rule 4: without --fresh and without reuse, the
+    verdict refuses and runs nothing (exit 1, no run, no suite event, no source line, status Review)."""
     with ThreadPoolExecutor(max_workers=WORKERS) as ex:
         futures = {c: ex.submit(_setup, template, tmp_path / f"setup{i}", c) for i, c in enumerate(CHANGES)}
         setups = {c: f.result() for c, f in futures.items()}
@@ -595,6 +629,8 @@ def test_br6_sweep_verdict_reuse_iff_key_unchanged(template, tmp_path):
         passes = change != "config value"
         if reuse:
             want = {"rc": 0, "runs": 0, "source": [reused_line(c0)], "cache": ["hit"], "status": "Done"}
+        elif not fresh:
+            want = {"rc": 1, "runs": 0, "source": [], "cache": [], "status": "Review"}
         else:
             want = {"rc": 0 if passes else 1, "runs": 1, "source": ["fresh run"] if passes else [],
                     "cache": ["bypass" if fresh else "miss"], "status": "Done" if passes else "Review"}

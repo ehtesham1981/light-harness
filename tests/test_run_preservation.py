@@ -9,7 +9,12 @@ Allowed differences, and only these: the per-run TEMP/TMP/TMPDIR in the suite's 
 load fields of suite-run records (BR-12) and the leftover-files warning line (BR-10). The allowed changes
 themselves are checked by the example tests of AC-5, AC-6 and AC-8. Issue #39, merged later, also changed a
 fresh `verdict pass` (its `Suite and probes: fresh run` line and its suite record's `miss`); the gate sweep
-undoes exactly those two before comparing (tests/test_verdict_reuse.py checks them).
+undoes exactly those two before comparing (tests/test_verdict_reuse.py checks them). Issue #37, later still,
+made a plain `verdict pass` on a cache miss refuse without running (the fresh run is now opt-in, `--fresh`, with
+the base's `bypass` record) and made it refuse while a saved probe is neither promoted nor waived: the gate sweep
+runs the current `verdict pass` cells with `--fresh` after a human waives the snapshot's probe
+(run_scenarios.run_gate_case's `issue37`; tests/test_verdict_final.py and tests/test_probe_promote.py check
+those changes).
 """
 from __future__ import annotations
 
@@ -96,7 +101,7 @@ def test_br7_gates_sweep(tmp_path, tmp_path_factory):
     warning line may be added."""
     base = tmp_path_factory.getbasetemp()
     snaps = T.chain(base, "new")
-    got = RS.gates_level(snaps, tmp_path / "gates", base)
+    got = RS.gates_level(snaps, tmp_path / "gates", base, issue37=True)
     keys = [f"{g} | {r}" for g, r in RS.GATE_CASES]
     assert len(keys) == 20 and sorted(GOLDEN["gates"]) == sorted(keys)
     diffs = []

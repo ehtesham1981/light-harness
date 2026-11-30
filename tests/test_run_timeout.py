@@ -229,15 +229,20 @@ harness.main()
 
 @pytest.mark.parametrize("snap,args,status_after", [
     ("build", ["redgate"], "Build"),
-    ("review", ["verdict", "pass", "--by", "Reviewer"], "Review"),
+    ("review", ["verdict", "pass", "--by", "Reviewer", "--fresh"], "Review"),
     ("plan", ["set-status", "Build"], "Plan"),
 ], ids=["redgate", "verdict-pass", "set-status-build"])
 def test_ac1_gates_exit_124(snaps, tmp_path, tmp_path_factory, snap, args, status_after):
     """AC-1 BR-1 (Q-7): with suite_timeout 1 (patched in the harness child) and a suite that sleeps, `redgate`,
     `verdict pass` and `set-status Build` (the baseline) each fail with `suite timed out after 1 s`, exit
     124; the status is unchanged (set-status Build stays Plan), the red gate isn't recorded, and the run
-    lock is released."""
+    lock is released. Issue #37: a `verdict pass` that runs the suite is now `--fresh` (a plain one on a cache
+    miss refuses without running), and the review snapshot's saved probe is waived first (an unkept probe
+    refuses PASS before any run)."""
     toy = T.clone(snaps[snap], tmp_path / "lab", tmp_path_factory.getbasetemp())
+    if args[0] == "verdict":
+        rc, out = toy.human("probe", "waive", "RV-1.1", "--reason", "issue #37: not kept")
+        assert rc == 0, out
     redgate_before = toy.block("redgate")
     toy.ctl("import time\nif TEST in ('t', 'old'):\n    time.sleep(4)\n")
     p = toy.start(*args, code=SHORT)
