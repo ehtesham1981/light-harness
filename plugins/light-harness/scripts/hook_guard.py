@@ -55,7 +55,7 @@ REVIEW_AGENTS = {"light-harness:reviewer": "reviewer", "reviewer": "reviewer",
 WRITE_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
 
 
-def review_agent(agent_type) -> str | None:
+def review_agent(agent_type) -> "str | None":  # quoted: this module runs on Python 3.9
     """'reviewer' | 'sweeper' for those agents' calls, else None. Any other value (missing, another
     agent, another spelling) keeps the guard exactly as it is for everyone else."""
     return REVIEW_AGENTS.get(agent_type) if isinstance(agent_type, str) else None
