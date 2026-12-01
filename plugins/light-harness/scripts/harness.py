@@ -1832,7 +1832,9 @@ def cmd_sweep_run(args):
     if not cmd:
         print("usage: light-harness sweep-run -- <command> [args...]", file=sys.stderr)
         sys.exit(2)
-    with sweep_lock("sweep-run"):
+    # SIGTERM / SIGHUP raise SystemExit inside (POSIX), so the child's tree is killed and the lock released
+    # rather than left to a child in its own session, out of reach of the signal
+    with sweep_lock("sweep-run"), _signals_stop():
         try:  # its own process group on POSIX, so kill_tree can stop everything it starts
             proc = subprocess.Popen(cmd, **({"start_new_session": True} if os.name != "nt" else {}))
         except FileNotFoundError as e:
@@ -2792,9 +2794,45 @@ def probe_referenced(entry: dict, text: str) -> bool:
     return bool(ids) and re.search(rf"(?<![A-Za-z0-9])(?:{ids})(?![0-9])", text) is not None
 
 
-def unkept_probes(entries: list[dict]) -> list[str]:
-    """Ids of saved probes that are neither promoted to a regression test nor waived by a human."""
-    return [p.get("id", "?") for p in entries if isinstance(p, dict) and not p.get("promoted") and not p.get("waived")]
+def promoted_test_problem(entry: dict, cfg: dict | None, tree: str | None = None) -> str | None:
+    """What makes a promoted probe's regression test no longer keep it, or None: the test must still be a test
+    file (test_globs; skipped when `cfg` is None), tracked (in `tree`, a commit, when given; else in the index
+    and on disk) and naming the probe. The promote record alone isn't enough: the test can be deleted or
+    edited after it."""
+    rel = str((entry.get("promoted") or {}).get("test") or "")
+    pid = entry.get("id", "?")
+    if not rel:
+        return "its promote record names no test"
+    if cfg is not None and (not matches(rel, cfg.get("test_globs") or [])
+                            or matches(rel, cfg.get("always_allowed") or [])):
+        return f"its promoted test {rel} is not a test file (it doesn't match test_globs)"
+    if tree:
+        there = subprocess.run(["git", "cat-file", "-e", f"{tree}:{rel}"], cwd=str(ROOT),
+                               capture_output=True).returncode == 0
+        text = state_file(tree, rel) if there else None
+    else:
+        there = (ROOT / rel).is_file() and rel in git("ls-files", "-z", "--", rel, check=False).split("\0")
+        text = (ROOT / rel).read_text(encoding=UTF8, errors="ignore") if there else None
+    if text is None:
+        return f"its promoted test {rel} isn't tracked any more (deleted?)"
+    if not probe_referenced(entry, text):
+        return f"its promoted test {rel} no longer names {pid}"
+    return None
+
+
+def unkept_probes(entries: list[dict], cfg: dict | None = None, tree: str | None = None,
+                  check: bool = False) -> list[str]:
+    """Saved probes that are neither promoted to a regression test nor waived by a human: their ids, and with
+    `check`, also each promoted probe whose test no longer keeps it (`id (why)`, see promoted_test_problem)."""
+    out = []
+    for p in entries:
+        if not isinstance(p, dict) or p.get("waived"):
+            continue
+        if not p.get("promoted"):
+            out.append(p.get("id", "?"))
+        elif check and (why := promoted_test_problem(p, cfg, tree)):
+            out.append(f"{p.get('id', '?')} ({why})")
+    return out
 
 
 KEEP_HINT = ("promote each to a tracked regression test with `light-harness probe promote <id> --test <path>` "
@@ -3875,6 +3913,11 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
                              f"\n```\n{tail(pout, 15)}\n```")
         if saved and not failing:
             info.append(f"Saved probes: all {len(saved)} pass{reused}")
+        for p in saved:  # a promoted probe is kept only while its regression test is (PR #55)
+            if isinstance(p, dict) and p.get("promoted") and not p.get("waived") \
+                    and (why := promoted_test_problem(p, cfg)):
+                fails.append(f"Saved probe: {p.get('id', '?')} was promoted, but {why}. Restore it, or promote "
+                             "the probe to another test (`light-harness probe promote`)")
         TEL.update(probes=len(saved), probes_failing=len(failing))
         if not hit:
             # Store only a fully passing run, and only if the key is the same after the run as before it
@@ -4176,7 +4219,8 @@ def cmd_finish_task(args):
         saved = json.loads(state_file(st, PROBES) or "[]")
     except ValueError:
         saved = []
-    unkept = unkept_probes(saved if isinstance(saved, list) else [])
+    unkept = unkept_probes(saved if isinstance(saved, list) else [], load_config() if wt else None, tree=tip,
+                           check=True)
     if unkept:
         die(f"saved probes not promoted or waived: {', '.join(unkept)}; " + KEEP_HINT)
     vrow = next((r for r in (harness_log() if wt else []) if r[2].startswith("harness: verdict pass")), None)
@@ -5177,7 +5221,7 @@ def cmd_verdict(args):
         unchecked = [a for a in acs(text) if a not in checked]
         if unchecked:
             problems.append("ACs not ticked in §11.1: " + ", ".join(unchecked))
-        unkept = unkept_probes(probes())
+        unkept = unkept_probes(probes(), load_config(), check=True)
         if unkept:
             problems.append("saved probes not promoted or waived: " + ", ".join(unkept) + "; " + KEEP_HINT)
         if problems:

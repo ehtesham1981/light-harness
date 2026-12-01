@@ -42,40 +42,52 @@ def base(tmp_path_factory) -> Path:
 
 
 # --- 1: a promoted probe's test must still be there --------------------------------------------------
-def promoted_then(base: Path, tmp_path: Path, how: str) -> T.Toy:
-    """RV-1.1 promoted to tests/test_rv1_regress.py in Build; then that test is deleted, or rewritten so it no
-    longer names the probe, and the change committed; the issues resolved, AC-1 ticked, status Review."""
-    toy = PP.toy_at(base, tmp_path, "probe")
-    PP.promote(toy)
+def undo_promoted_test(toy: T.Toy, how: str) -> None:
+    """Delete the promoted test, or rewrite it so it no longer names the probe, and commit that."""
     if how == "deleted":
         toy.git("rm", "-q", PP.TEST_REL)
     else:
         T.write(toy.task / PP.TEST_REL, UNNAMED)
         toy.git("add", "-A")
     toy.git("commit", "-qm", f"promoted test {how}")
-    T.edit(toy.contract, *RESOLVE)
-    toy.ok("set-status", "Review")
-    return toy
 
 
 @pytest.mark.parametrize("how", ["deleted", "unnamed"])
-def test_pr55_1_removed_promoted_test_refused(base, tmp_path, how):
-    """PR #55 finding 1: the promoted test deleted (or no longer naming RV-1.1) -> verify fails and
-    `verdict pass` is refused, both naming the probe and its test; no verdict is recorded."""
-    toy = promoted_then(base, tmp_path, how)
+def test_pr55_1_removed_promoted_test_fails_verify(base, tmp_path, how):
+    """PR #55 finding 1 (verify, Build): RV-1.1 promoted, then its test deleted (or no longer naming RV-1.1)
+    and committed -> verify fails naming the probe and its test, so the task can't go to Review either."""
+    toy = PP.toy_at(base, tmp_path, "probe")
+    PP.promote(toy)
+    undo_promoted_test(toy, how)
+    T.edit(toy.contract, *RESOLVE)
     rc, out = toy.h("verify")
     assert rc == 1 and PP.PID in out and PP.TEST_REL in out, f"verify passed with the promoted test {how}:\n{out}"
+    rc, out = toy.h("set-status", "Review")
+    assert rc == 1 and toy.status() == "Build", out
+
+
+@pytest.mark.parametrize("how", ["deleted", "unnamed"])
+def test_pr55_1_removed_promoted_test_refuses_verdict(base, tmp_path, how):
+    """PR #55 finding 1 (verdict): RV-1.1 promoted in Build, the task in Review, then its test deleted (or no
+    longer naming RV-1.1) and committed -> `verdict pass` is refused naming the probe and its test; no verdict
+    is recorded."""
+    toy = PP.toy_at(base, tmp_path, "probe")
+    PP.promote(toy)
+    T.edit(toy.contract, *RESOLVE)
+    toy.ok("set-status", "Review")
+    undo_promoted_test(toy, how)
     trail = PP.subjects(toy)
     rc, out = toy.h("verdict", "pass")
-    assert rc == 1 and PP.PID in out and PP.TEST_REL in out, f"verdict pass with the promoted test {how}:\n{out}"
+    assert rc == 1 and f"{PP.PID} (its promoted test {PP.TEST_REL}" in out, \
+        f"verdict pass didn't name the probe whose test is {how}:\n{out}"
     assert toy.status() == "Review"
     assert not [s for s in PP.subjects(toy)[len(trail):] if s.startswith("harness: verdict")]
 
 
-def test_pr55_1_unit_promoted_test_problem(tmp_path):
+def test_pr55_1_unit_promoted_test_problem(box):  # noqa: F811 - an isolated machine with a git identity
     """PR #55 finding 1 (unit): promoted_test_problem names what is wrong with a promoted test, or None."""
     import harness as H
-    repo = T.mini_repo(tmp_path / "repo")
+    repo = box["repo"]
     T.write(repo / "tests" / "test_rv.py", "def test_x():\n    '''RV-1.1'''\n")
     T.write(repo / "tests" / "test_other.py", "def test_y():\n    pass\n")
     T.write(repo / "notes.txt", "RV-1.1\n")
