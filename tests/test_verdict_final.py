@@ -92,7 +92,7 @@ def key_changed_in_review(lab) -> None:
     lab.human_ok("probe", "waive", "RV-2.1", "--reason", "rule 4 test: not kept")
 
 
-def test_rule4_fresh_on_changed_tree_runs_and_passes(lab):
+def test_rule4_fresh_after_key_change_runs_and_passes(lab):
     """Rule 4: `verdict pass --fresh` after the key changed (a probe saved in Review, waived) still runs the suite
     (once) and passes."""
     review_ready(lab)

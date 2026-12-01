@@ -97,9 +97,10 @@ def test_rule3_promote_happy_path(base, tmp_path):
     assert isinstance(pr, dict) and pr.get("test") == TEST_REL and pr.get("when"), entry(toy)
 
 
-def test_rule3_promote_by_probe_id_in_review(base, tmp_path):
-    """Rule 3 (promote): allowed in Review too; the probe's own id (RV-1.1) as a whole word is a reference."""
-    toy = toy_at(base, tmp_path, "review")
+def test_rule3_promote_by_probe_id(base, tmp_path):
+    """Rule 3 (promote): the probe's own id (RV-1.1) as a whole word is a reference. (Promote runs in Build or
+    Rework only since the #22 merge: tests/test_review_round5.py checks the refusal in Review.)"""
+    toy = toy_at(base, tmp_path, "probe")
     add_regress(toy, REGRESS.replace("RV-1 regression (promoted from probe RV-1.1)", "guards RV-1.1"))
     toy.ok("probe", "promote", PID, "--test", TEST_REL)
     assert entry(toy).get("promoted", {}).get("test") == TEST_REL
@@ -248,8 +249,8 @@ def done_with_unpromoted_probe(toy: T.Toy) -> None:
 
 
 @pytest.mark.parametrize("stage", ["Done", "Plan"])
-def test_rule3_promote_refused_outside_build_review_rework(base, tmp_path, stage):
-    """Rule 3 (promote): only in Build, Review or Rework; in Done (or Plan) -> exit 1, nothing recorded."""
+def test_rule3_promote_refused_outside_build_rework(base, tmp_path, stage):
+    """Rule 3 (promote): only in Build or Rework; in Done (or Plan) -> exit 1, nothing recorded."""
     toy = toy_at(base, tmp_path, "review" if stage == "Done" else "probe")
     if stage == "Done":
         done_with_unpromoted_probe(toy)   # before the test is added: #22 refuses PASS on a change during Review

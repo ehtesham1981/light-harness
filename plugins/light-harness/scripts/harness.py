@@ -2682,8 +2682,10 @@ def cmd_probe(args):
         sys.exit(1 if bad else 0)
     if args.action == "promote":
         st = get_status(text)
-        if st not in ("Build", "Review", "Rework"):
-            die(f"status is {st}; probes are promoted in Build, Review or Rework")
+        if st not in ("Build", "Rework"):
+            die(f"status is {st}; probes are promoted in Build or Rework: before review, or after a FAIL sends the "
+                "task back (the promoted test is a commit, and `verdict pass` refuses when tracked files changed "
+                "during Review)")
         ps = probes()
         hit = next((p for p in ps if p["id"].lower() == (args.target or "").lower()), None)
         if not hit:
@@ -3967,8 +3969,8 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
                      "in this task's tests")
     if swept and not missing_sweeps(text, alltests):
         info.append(f"Traceability: {', '.join(swept)} swept by [sweep]-tagged tests")
-    if task_level(text) == "small":  # #22: no multi-megabyte goldens on a small task
-        for f, n in oversized_test_files(task_test_files(cfg)):
+    if task_level(text) == "small":  # #22: no multi-megabyte goldens on a small task, tracked or in the sweep
+        for f, n in oversized_test_files(task_test_files(cfg) + _sweep_dir_files()):  # folder (#37 puts them there)
             fails.append(f"Golden size: {f} is {human_size(n)} ({n:,} bytes); a small task allows test files up to "
                          f"{GOLDEN_LIMIT // 1024} KB. Generate the expected results from a small fixture set or from "
                          "`light-harness baseline` instead.")

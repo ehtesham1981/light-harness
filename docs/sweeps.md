@@ -17,7 +17,7 @@ moved. Each of those calls the same check function as its sweep, so the two can'
 | `test_rv26_deep_tree_never_crashes_cleanup_sweep` | 85 | new `test_rv26_deep_tree_cleanup_regression` (depth 1,100, a read-only file at the bottom, each way the run ends) |
 | `test_br14_otherwise_sweep` | 34 | `test_br14_otherwise_real_processes` (RV-15's malformed starts with real processes), `test_rv14_denied_pid_frees_slot_and_lock`, `test_run_locks.py::test_br14_orphan_decision_sweep` (a cheap sweep left in the default run), `test_run_locks.py::test_ac10_killed_command_orphan_stopped_by_next_run` |
 | `test_br7_run_tests_sweep` | 34 | `test_br7_gates_sweep` (the same base comparison at gate level, ~10 s, left in the default run); `test_run_concurrency.py::test_ac4_ex3_concurrency_substituted`, `test_run_concurrency.py::test_ac4_ex4_no_placeholder_argv_unchanged` |
-| `test_br7_sweep_fresh_verdict_matches_base` | 30 | new `test_br7_sample_fresh_verdict_matches_base` (two of the twelve cells against the same golden); `test_verdict_final.py::test_rule4_fresh_on_changed_tree_runs_and_passes` |
+| `test_br7_sweep_fresh_verdict_matches_base` | 30 | new `test_br7_sample_fresh_verdict_matches_base` (two of the twelve cells against the same golden); `test_verdict_final.py::test_rule4_fresh_after_key_change_runs_and_passes` |
 | `test_ac2_br2_sweep_fail_closed` | 28 | new `test_ac2_br2_sample_fail_closed` (every interpreter state × {Read a task file, Edit `.env`} × {python3 3.9+, no Python}) |
 
 Task sweeps are a different thing. A task's own sweeps live in `.tasks/<name>/.light-harness/sweeps/` and run in
