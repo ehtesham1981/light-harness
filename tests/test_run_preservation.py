@@ -9,9 +9,12 @@ Allowed differences, and only these: the per-run TEMP/TMP/TMPDIR in the suite's 
 load fields of suite-run records (BR-12) and the leftover-files warning line (BR-10). The allowed changes
 themselves are checked by the example tests of AC-5, AC-6 and AC-8. Issue #39, merged later, also changed a
 fresh `verdict pass` (its `Suite and probes: fresh run` line and its suite record's `miss`); the gate sweep
-undoes exactly those two before comparing (tests/test_verdict_reuse.py checks them). Issue #37, later still,
-made a plain `verdict pass` on a cache miss refuse without running (the fresh run is now opt-in, `--fresh`, with
-the base's `bypass` record) and made it refuse while a saved probe is neither promoted nor waived: the gate sweep
+undoes exactly those two before comparing (tests/test_verdict_reuse.py checks them). Issue #22 added the verdict
+block's last line `Review round: N` (tests/test_review_rounds.py checks it); the gate sweep strips that line too.
+Issue #31, also later, added the red-gate block's `- Mode: full suite` line; the sweep removes exactly that
+line before comparing (tests/test_redgate_scoped.py checks it and the scoped mode).
+Issue #37, later still, made a plain `verdict pass` on a cache miss refuse without running (the fresh run is
+now opt-in, `--fresh`, with the base's `bypass` record) and made it refuse while a saved probe is neither promoted nor waived: the gate sweep
 runs the current `verdict pass` cells with `--fresh` after a human waives the snapshot's probe
 (run_scenarios.run_gate_case's `issue37`; tests/test_verdict_final.py and tests/test_probe_promote.py check
 those changes).
@@ -54,13 +57,25 @@ def _first_diff(a: dict, b: dict) -> str:
 def _without_issue39_changes(rec: dict) -> dict:
     """Undo the two changes issue #39 made to a fresh `verdict pass`, which postdate this golden file:
     the verdict block's `Suite and probes: fresh run` line, and the review-gate suite record's cache field,
-    now `miss` where the base harness, which never reused a run for the verdict, wrote `bypass`."""
+    now `miss` where the base harness, which never reused a run for the verdict, wrote `bypass`. Also undoes
+    issue #22's `Review round: N` line at the end of the verdict block."""
     blocks = dict(rec["blocks"])
+    # Issue #22's `Review round: N` line comes last: strip it first, with the line break before it.
+    blocks["verdict"] = re.sub(r" *\nReview round: \d+$", "", blocks["verdict"])
     # The line is appended as a Markdown line break: two spaces end the line before it.
     blocks["verdict"] = re.sub(r" *\nSuite and probes: fresh run$", "", blocks["verdict"])
     suite = [dict(e, cache="bypass") if e.get("gate") == "review" and e.get("cache") == "miss" else e
              for e in rec["suite"]]
     return dict(rec, blocks=blocks, suite=suite)
+
+
+def _without_issue31_changes(rec: dict) -> dict:
+    """Undo the one change issue #31 made to a red gate without `test_cmd_files`, which postdates this golden
+    file: the red-gate block's `- Mode: full suite` line, right after its first line."""
+    blocks = dict(rec["blocks"])
+    if isinstance(blocks.get("redgate"), str):
+        blocks["redgate"] = blocks["redgate"].replace("\n- Mode: full suite\n", "\n", 1)
+    return dict(rec, blocks=blocks)
 
 
 @pytest.mark.sweep  # slow: runs with `pytest -m sweep` (README, Contributing)
@@ -112,6 +127,7 @@ def test_br7_gates_sweep(tmp_path, tmp_path_factory):
         a, b = RS.comparable_gate(got[k]), RS.comparable_gate(GOLDEN["gates"][k])
         if k.startswith("verdict pass |"):
             a = _without_issue39_changes(a)
+        a = _without_issue31_changes(a)
         if a != b:
             diffs.append(f"{k}: {_first_diff(a, b)}")
     print(f"BR-7 gates sweep: {len(diffs)} of {len(keys)} gate runs differ from the base harness")

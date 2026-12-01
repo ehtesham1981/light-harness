@@ -58,16 +58,17 @@ def test_rule4_unchanged_tree_runs_no_suite(lab):
 
 
 def test_rule4_changed_tree_refuses_without_running(lab):
-    """Rule 4: the tree changed after review started -> `verdict pass` exits 1 with `PASS refused`, tells the
-    agent to re-run `light-harness verify`, runs no suite (counter unchanged, no fresh suite event); status
-    stays Review and no verdict is recorded."""
+    """Rule 4, with issue #22 BR-13: the tree changed after review started -> `verdict pass` exits 1 with
+    `PASS refused`, runs no suite (counter unchanged, no fresh suite event); status stays Review and no verdict
+    is recorded. #22's tree check comes first and names the changed file (a change to the work during Review
+    goes back to Rework); rule 4's own refusal shows on a key change outside the tree (the tests below)."""
     review_ready(lab)
     trail = lab.trail_subjects()
     lab.code(IMPL2)
     r = lab.verdict("pass")
     assert r["rc"] == 1, r["out"]
     assert "PASS refused" in r["out"], r["out"]
-    assert "light-harness verify" in r["out"], r["out"]
+    assert "tracked files changed since Review began: src/t.py" in r["out"], r["out"]
     assert r["runs"] == 0 and r["probe_runs"] == 0, f"verdict pass ran the suite {r['runs']}x:\n{r['out']}"
     assert not [s for s in r["suites"] if s.get("cache") != "hit"], r["suites"]
     assert lab.stage() == "Review"
@@ -84,10 +85,18 @@ def test_rule4_unanchored_refuses_without_running(lab):
     assert lab.stage() == "Review"
 
 
+def key_changed_in_review(lab) -> None:
+    """A reuse-key change during Review that isn't a change to the work (issue #22 refuses those): the reviewer
+    saves a probe, and a human waives it (rule 3 refuses an unkept probe)."""
+    lab.probe_add("RV-2", note="reviewer")
+    lab.human_ok("probe", "waive", "RV-2.1", "--reason", "rule 4 test: not kept")
+
+
 def test_rule4_fresh_on_changed_tree_runs_and_passes(lab):
-    """Rule 4: `verdict pass --fresh` on a changed tree still runs the suite (once) and passes."""
+    """Rule 4: `verdict pass --fresh` after the key changed (a probe saved in Review, waived) still runs the suite
+    (once) and passes."""
     review_ready(lab)
-    lab.code(IMPL2)
+    key_changed_in_review(lab)
     r = lab.verdict("pass", "--fresh")
     assert r["rc"] == 0, r["out"]
     assert r["runs"] == 1, r["out"]
@@ -95,10 +104,12 @@ def test_rule4_fresh_on_changed_tree_runs_and_passes(lab):
 
 
 def test_rule4_reverify_then_pass(lab):
-    """Rule 4: after the refusal, re-running verify (a real run on the new tree) lets `verdict pass` reuse it."""
+    """Rule 4: after the refusal (the key changed in Review: a probe saved, waived), re-running verify (a real
+    run under the new key) lets `verdict pass` reuse it."""
     review_ready(lab)
-    lab.code(IMPL2)
-    assert lab.verdict("pass")["rc"] == 1
+    key_changed_in_review(lab)
+    r = lab.verdict("pass")
+    assert r["rc"] == 1 and "light-harness verify" in r["out"] and r["runs"] == 0, r["out"]
     rc, out, ran = lab.verify()
     assert rc == 0 and ran == 1, out
     r = lab.verdict("pass")

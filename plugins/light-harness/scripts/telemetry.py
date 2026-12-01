@@ -503,9 +503,15 @@ def suite_figures(ev: list[dict]) -> dict:
     hits = sum(e.get("cache") == "hit" for e in suites)
     misses = sum(e.get("cache") == "miss" for e in suites)
     runs = [e for e in suites if e.get("cache") != "hit"]
-    return {"suite_runs": len(runs), "cache_hits": hits, "cache_misses": misses,
-            "cache_hit_rate": hits / (hits + misses) if hits + misses else None,
-            "suite_minutes": _finite_sum(_suite_seconds(e.get("duration_s")) for e in runs) / 60}
+    out = {"suite_runs": len(runs), "cache_hits": hits, "cache_misses": misses,
+           "cache_hit_rate": hits / (hits + misses) if hits + misses else None,
+           "suite_minutes": _finite_sum(_suite_seconds(e.get("duration_s")) for e in runs) / 60}
+    # Runs of only the task's own test files (a scoped red gate, #31), counted within suite_runs. Left out
+    # when there are none, so tasks without them show and export exactly what they did before.
+    targeted = sum(e.get("scope") == "targeted" for e in runs)
+    if targeted:
+        out["targeted_runs"] = targeted
+    return out
 
 
 LOAD_FIELDS = ("slots", "running", "load_avg", "wait_s")
@@ -541,7 +547,7 @@ def load_figures(ev: list[dict]) -> dict | None:
 
 
 def kpis(trails: dict, finished: set, events: list[dict], now: float | None = None,
-         issue_rounds: dict | None = None) -> dict:
+         issue_rounds: dict | None = None, levels: dict | None = None) -> dict:
     """KPIs from the audit trails ({task: [(epoch, subject), ...]} oldest first, available for every
     task ever run here) and the event log (richer, from 1.5.0 on). `issue_rounds` ({task: the issues
     table each time a review started and at each verdict, oldest first}) gives the same-class-reopened
@@ -717,10 +723,46 @@ def kpis(trails: dict, finished: set, events: list[dict], now: float | None = No
     summary.update(suite_runs=sum(t["suite_runs"] for t in vals), cache_hits=hits, cache_misses=misses,
                    cache_hit_rate=hits / (hits + misses) if hits + misses else None,
                    suite_minutes=_finite_sum(t["suite_minutes"] for t in vals))
+    targeted = sum(t.get("targeted_runs", 0) for t in vals)
+    if targeted:
+        summary["targeted_runs"] = targeted
     load = load_figures(events)
     if load is not None:
         summary["suite_load"] = load
+    if levels is not None:  # #22: each task's level and §6 questions, and the cost per level
+        for slug, t in tasks.items():
+            lv = levels.get(slug) or {}
+            t["level"] = lv.get("level") or "standard"
+            t["questions"] = lv.get("questions")
+        summary["by_level"] = _by_level(tasks)
     return {"summary": summary, "tasks": tasks, "engineers": eng_out}
+
+
+LEVEL_ORDER = ("small", "standard", "critical")
+
+
+def _by_level(tasks: dict) -> dict:
+    """Per level (small, standard, critical; only levels with a task): tasks, mean §6 questions, median lead
+    time (done tasks), median human and agent time (tasks with turn data) and mean review rounds."""
+    def med(xs):
+        return statistics.median(xs) if xs else None
+
+    out = {}
+    for level in LEVEL_ORDER:
+        ts = [t for t in tasks.values() if t.get("level") == level]
+        if not ts:
+            continue
+        qs = [t["questions"] for t in ts if t.get("questions") is not None]
+        splits = [t["time_split"] for t in ts if t["time_split"]]
+        out[level] = {
+            "tasks": len(ts),
+            "questions": sum(qs) / len(qs) if qs else None,
+            "median_lead_time_s": med([t["lead_time_s"] for t in ts if t["lead_time_s"] is not None]),
+            "median_human_s": med([x["human_s"] for x in splits]),
+            "median_agent_s": med([x["agent_s"] for x in splits]),
+            "review_rounds": sum(t["review_rounds"] for t in ts) / len(ts),
+        }
+    return out
 
 
 def _iso(t):
@@ -759,7 +801,8 @@ def _minutes(m) -> str:
 
 
 def _suite_line(x) -> str:
-    return f"{x['suite_runs']} · cache hit rate {_rate(x['cache_hit_rate'])} · suite minutes {_minutes(x['suite_minutes'])}"
+    runs = f"{x['suite_runs']} ({x['targeted_runs']} targeted)" if x.get("targeted_runs") else f"{x['suite_runs']}"
+    return f"{runs} · cache hit rate {_rate(x['cache_hit_rate'])} · suite minutes {_minutes(x['suite_minutes'])}"
 
 
 def _load_line(x) -> str:
@@ -792,6 +835,7 @@ def render(data: dict, only: str | None = None) -> str:
         out.append(f"Task {only}: {t['status']}" + (f", stage {t['stage']}" if t["stage"] else "")
                    + f", started {t['started'] or '-'}")
         rows = [("Lead time", dur(t["lead_time_s"]) if t["lead_time_s"] is not None else f"- (open for {dur(t['age_s'])})"),
+                *([("Level", t["level"]), ("Open questions", _num(t.get("questions")))] if "level" in t else []),
                 ("Review rounds", t["review_rounds"]), ("Same class reopened", t["same_class_reopened"]),
                 ("First-pass review", {True: "yes", False: "no", None: "-"}[t["first_pass"]]),
                 ("Plan approvals", t["approvals"]), ("Approval wait", ", ".join(map(dur, t["approval_wait_s"])) or "-"),
@@ -836,14 +880,24 @@ def render(data: dict, only: str | None = None) -> str:
         out.append("  guard blocks: " + ", ".join(f"{k} {v}" for k, v in s["guard_blocks_by_rule"].items()))
     if data["tasks"]:
         out.append("")
+        leveled = "by_level" in s
         out.append(f"{'Task':<24} {'Status':<12} {'Lead time':>10} {'Reviews':>8} {'1st pass':>8} "
-                   f"{'Appr. wait':>10} {'Red-gate✗':>9} {'Verify✗':>8} {'Blocks':>7} {'Unlocks':>8} {'Reopened':>8}")
+                   f"{'Appr. wait':>10} {'Red-gate✗':>9} {'Verify✗':>8} {'Blocks':>7} {'Unlocks':>8} {'Reopened':>8}"
+                   + (f" {'Level':>9}" if leveled else ""))
         for slug, t in data["tasks"].items():
             lead = dur(t["lead_time_s"]) if t["lead_time_s"] is not None else f"({dur(t['age_s'])})"
             fp = {True: "yes", False: "no", None: "-"}[t["first_pass"]]
             out.append(f"{slug[:24]:<24} {t['status']:<12} {lead:>10} {t['review_rounds']:>8} {fp:>8} "
                        f"{dur(_median(t['approval_wait_s'])):>10} {t['red_gate_fails']:>9} {t['verify_fails']:>8} "
-                       f"{sum(t['guard_blocks'].values()):>7} {t['unlocks']:>8} {t['same_class_reopened']:>8}")
+                       f"{sum(t['guard_blocks'].values()):>7} {t['unlocks']:>8} {t['same_class_reopened']:>8}"
+                       + (f" {t.get('level', 'standard'):>9}" if leveled else ""))
+        if leveled and s["by_level"]:
+            out.append("")
+            out.append(f"{'By level':<24}  {'Tasks':>5}  {'Questions':>9}  {'Lead time':>9}  {'Human':>9}  "
+                       f"{'Agent':>9}  {'Reviews':>7}")
+            for level, v in s["by_level"].items():
+                out.append(f"{level:<24}  {v['tasks']:>5}  {_num(v['questions']):>9}  {dur(v['median_lead_time_s']):>9}  "
+                           f"{dur(v['median_human_s']):>9}  {dur(v['median_agent_s']):>9}  {_num(v['review_rounds']):>7}")
         split = {k: t["time_split"] for k, t in data["tasks"].items() if t["time_split"]}
         if split:
             out.append("")

@@ -35,7 +35,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import verdict_lab as VL  # noqa: E402
-from verdict_lab import IMPL2, SLUG, WRONG, source_lines  # noqa: E402
+from verdict_lab import IMPL2, SLUG, source_lines  # noqa: E402
 
 STALE = "PASS refused: there is no passing `light-harness verify` on exactly this tree"
 UNKEPT = "not promoted or waived"
@@ -149,7 +149,7 @@ def test_ac1_ex1_unchanged_review_verdict_reuses(lab, tmp_path):
     assert lines[0].startswith("**Verdict: PASS** by reviewer — "), block
     assert lines[1] == "Issues: 3 logged, 0 unresolved", block
     assert source_lines(block) == [f"reused verify {e['label']} (key {k[:12]})"], block
-    assert len(lines) == 3, block
+    assert len(lines) == 4 and lines[3] == "Review round: 1", block
     assert [(s["gate"], s.get("cache"), s["duration_s"], s["result"]) for s in r["suites"]] == \
         [("review", "hit", 0, "pass")]
     cmd = lab.command_events("verdict")[-1]
@@ -201,20 +201,23 @@ def test_ac1_ex4_reuse_of_reuse(lab):
 
 # --- AC-2 -------------------------------------------------------------------------------------------
 def test_ac2_ex2_tracked_edit_runs_fresh(lab):
-    """AC-2 EX-2 BR-2 BR-3 (Q-6), as changed by issue #37 rule 4: a same-behaviour edit of src/t.py after Review
-    -> plain `verdict pass` refuses and runs nothing; after a new `verify` (one run, a miss) it reuses that pass
-    (0 runs, hit, Done)."""
+    """AC-2 EX-2 BR-2 BR-3 (Q-6), as changed by issue #22 BR-13: a same-behaviour edit of src/t.py after Review is
+    a change to the work during Review, so `verdict pass` refuses before any run (exit 1, the message names
+    src/t.py, status Review, §11.4 pending, no verdict commit, no suite event). The tree check comes before issue
+    #37's anchored-verify check, so a new `verify` doesn't let it through either: the work goes back to Rework. A
+    key change during Review that runs only with `--fresh` is a saved probe (test_ac2_reviewer_probe_forces_fresh)."""
     review_ready(lab)
     lab.code(IMPL2)
     r = lab.verdict("pass")
-    refused_stale(lab, r)
+    assert r["rc"] == 1 and r["runs"] == 0, r["out"]
+    assert "PASS refused: tracked files changed since Review began: src/t.py." in r["out"], r["out"]
+    assert lab.stage() == "Review" and lab.block("verdict") == "_Pending._"
+    assert not any(s.startswith("harness: verdict") for s in lab.trail_subjects())
+    assert caches(r) == []
     rc, out, ran = lab.verify()
     assert rc == 0 and ran == 1, out
     r = lab.verdict("pass")
-    assert r["rc"] == 0 and r["runs"] == 0, r["out"]
-    assert caches(r) == [("review", "hit", "pass")]
-    assert lab.command_events("verdict")[-1].get("reused") is True
-    assert lab.stage() == "Done"
+    assert r["rc"] == 1 and r["runs"] == 0 and "tracked files changed since Review began" in r["out"], r["out"]
 
 
 def test_ac2_reviewer_probe_forces_fresh(lab):
@@ -269,13 +272,17 @@ def test_ac3_fail_fresh_refused(lab):
 
 # --- AC-4 -------------------------------------------------------------------------------------------
 def test_ac4_ex6_changed_key_failing_run_refused(lab, tmp_path):
-    """AC-4 EX-6 BR-2 (Q-6): src/t.py set to wrong code after Review -> a plain `verdict pass` is refused without
-    running (issue #37 rule 4); with `--fresh` it runs once and is refused (exit 1, the message, status Review,
-    §11.4 still pending, no verdict commit; event bypass/fail); and on an unchanged tree with a stored pass,
-    `--fresh` with the outside fail switch on is refused too."""
+    """AC-4 EX-6 BR-2 (Q-6): the key changed after Review (a probe saved in Review and waived; issue #22 BR-13
+    refuses a code edit during Review before any run, and issue #37 rule 3 an unkept probe) and the suite failing
+    (the outside fail switch) -> a plain `verdict pass` is refused without running (issue #37 rule 4); with
+    `--fresh` it runs once and is refused (exit 1, the message, status Review, §11.4 still pending, no verdict
+    commit; event bypass/fail); and on an unchanged tree with a stored pass, `--fresh` with the outside fail switch
+    on is refused too."""
     review_ready(lab)
     sibling = lab.clone(tmp_path / "sibling")
-    lab.code(WRONG)
+    lab.probe_add("RV-2", note="reviewer")
+    waive(lab, "RV-2.1")
+    lab.fail_suite()
     refused_stale(lab, lab.verdict("pass"))
     for flags, cache in ((("--fresh",), "bypass"),):
         r = lab.verdict("pass", *flags)
@@ -311,7 +318,8 @@ def test_ac5_metrics_counts_reuse_as_hit(lab, tmp_path):
         (m0["cache_hits"] + 1, m0["cache_misses"], m0["suite_runs"]), (m0, m1)
     assert m1["suite_minutes"] == m0["suite_minutes"]
 
-    changed.code(IMPL2)
+    changed.probe_add("RV-2", note="reviewer")    # a key change during Review (issue #22 BR-13 refuses code edits)
+    waive(changed, "RV-2.1")                       # issue #37 rule 3 refuses an unkept probe first
     m0 = changed.metrics()
     r = changed.verdict("pass")
     m1 = changed.metrics()
@@ -444,15 +452,17 @@ def test_ac8_reuse_digest_fields(seed):
 
 
 def test_ac8_ex7_forged_entry_runs_fresh(lab, tmp_path):
-    """AC-8 EX-7 BR-1 BR-8 (Q-12): (1) after an anchored Review pass, a same-behaviour edit (new key K2) and a
-    pass forged under K2 by a script importing harness.py: `status` shows it cached (#14 unchanged), but
+    """AC-8 EX-7 BR-1 BR-8 (Q-12): (1) after an anchored Review pass, a probe saved in Review and waived (new key
+    K2; issue #22 BR-13 refuses a code edit during Review before any run, and issue #37 rule 3 an unkept probe) and
+    a pass forged under K2 by a script importing harness.py: `status` shows it cached (#14 unchanged), but
     `verdict pass` doesn't reuse it: it refuses without running (issue #37 rule 4; before, it ran fresh).
     (2) a pass forged under the current, anchored key with one extra fake test (a digest the trail doesn't
     hold): also refused without a run."""
     e0 = review_ready(lab)
     sibling = lab.clone(tmp_path / "sibling")
 
-    lab.code(IMPL2)
+    lab.probe_add("RV-2", note="reviewer")
+    waive(lab, "RV-2.1")
     forged = lab.forge(dict(e0["results"]))
     assert forged["key"] != e0["key"]
     assert lab.verify_line() == f"cached, key {forged['key'][:12]} (passed {forged['label']})"
@@ -551,9 +561,11 @@ WORKERS = max(2, min(6, (os.cpu_count() or 2)))
 
 
 def _setup(template: VL.Lab, dest: Path, change: str) -> tuple:
-    """One setup per key change: verify stores and anchors C0; the change (gate records in Build/Plan); set-status
-    Review; the other changes after it; §11 resolved; a pass forged under the then-current key with one extra
-    fake test (anchor absent); then C0 is put back. Returns (lab, C0, forged entry, extra env for the verdict)."""
+    """One setup per key change: verify stores and anchors C0; the change (gate records in Build/Plan, and the
+    tracked and untracked file changes in Build too, since issue #22 BR-13 refuses a pass when the work changed
+    after Review began); set-status Review; the other changes after it; §11 resolved; a pass forged under the
+    then-current key with one extra fake test (anchor absent); then C0 is put back. Returns (lab, C0, forged
+    entry, extra env for the verdict)."""
     lab = template.clone(dest)
     lab.counter.write_text("", encoding="utf-8")
     rc, out, ran = lab.verify()
@@ -563,12 +575,12 @@ def _setup(template: VL.Lab, dest: Path, change: str) -> tuple:
         VL.new_red_gate(lab)
     elif change == "gate record: approval":
         VL.new_approval(lab)
-    lab.ok("set-status", "Review")
-    if change == "tracked file content":
+    elif change == "tracked file content":
         lab.code(IMPL2)
     elif change == "new untracked file":
         VL.write(lab.task / "src" / "extra.py", "X = 1\n")
-    elif change == "ignored names":
+    lab.ok("set-status", "Review")
+    if change == "ignored names":
         VL.write(lab.task / ".env", "SECRET=1\n")
     elif change == "config value":
         cfg = json.loads(lab.config.read_text(encoding="utf-8"))

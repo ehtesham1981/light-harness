@@ -204,10 +204,14 @@ def test_rule3_verdict_pass_refuses_unpromoted_probe(base, tmp_path):
 
 
 def test_rule3_promoted_probe_passes_and_finishes(base, tmp_path):
-    """Rule 3 (verdict, finish-task): RV-1.1 promoted -> verify -> `verdict pass` exit 0 (Done) ->
-    `finish-task` exit 0."""
-    toy = toy_at(base, tmp_path, "review")
+    """Rule 3 (verdict, finish-task): RV-1.1 promoted by the implementer in Build -> the issues resolved and AC-1
+    ticked -> Review -> verify -> `verdict pass` exit 0 (Done) -> `finish-task` exit 0. (The promoted test is
+    committed before Review: issue #22 refuses PASS when tracked files change during Review.)"""
+    toy = toy_at(base, tmp_path, "probe")
     promote(toy)
+    T.edit(toy.contract, "- [ ] AC-1", "- [x] AC-1", "| RV-1 | Low | Open", "| RV-1 | Low | Resolved",
+           "| RV-2 | Low | Open", "| RV-2 | Low | Resolved", "| RV-3 | Low | Open", "| RV-3 | Low | Resolved")
+    toy.ok("set-status", "Review")
     toy.ok("verify")
     toy.ok("verdict", "pass")
     assert toy.status() == "Done"
@@ -247,10 +251,11 @@ def done_with_unpromoted_probe(toy: T.Toy) -> None:
 def test_rule3_promote_refused_outside_build_review_rework(base, tmp_path, stage):
     """Rule 3 (promote): only in Build, Review or Rework; in Done (or Plan) -> exit 1, nothing recorded."""
     toy = toy_at(base, tmp_path, "review" if stage == "Done" else "probe")
-    add_regress(toy)
     if stage == "Done":
-        done_with_unpromoted_probe(toy)
+        done_with_unpromoted_probe(toy)   # before the test is added: #22 refuses PASS on a change during Review
+        add_regress(toy)
     else:
+        add_regress(toy)
         toy.ok("set-status", "Plan")
     trail = subjects(toy)
     rc, out = toy.h("probe", "promote", PID, "--test", TEST_REL)
