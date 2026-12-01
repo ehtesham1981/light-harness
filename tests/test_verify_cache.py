@@ -477,13 +477,14 @@ def _names(fn: ast.AST) -> set:
 def test_ac6_single_decision_point():
     """AC-6 BR-2 BR-5: the reuse decision is made in load_reuse only (no age check, no VERIFY_REUSE_S); its
     callers are verify (or #20's verify_reuse_decision) and reuse_report; cmd_status reads the cache only
-    through reuse_report; the §8.2 interfaces exist with their signatures."""
+    through reuse_report; the §8.2 interfaces exist with their signatures
+    (issue #37 added store_reuse's optional sweep_results)."""
     src = HARNESS_SRC.read_text(encoding="utf-8")
     tree = ast.parse(src)
     fns = _functions(tree)
     sigs = {"scripts_hash": [], "reuse_parts": ["cfg", "saved", "rg_state", "appr_state"],
             "reuse_key": ["cfg", "saved", "rg_state", "appr_state"], "stored_reuse": [], "load_reuse": ["key"],
-            "store_reuse": ["key", "out", "results"], "drop_reuse": [], "reuse_report": ["cfg"]}
+            "store_reuse": ["key", "out", "results", "sweep_results"], "drop_reuse": [], "reuse_report": ["cfg"]}
     for name, params in sigs.items():
         assert name in fns, f"{name}() missing"
         assert [a.arg for a in fns[name].args.args] == params, f"{name} signature changed"
@@ -699,6 +700,7 @@ def _sweep_cells(lab: Lab) -> list:
     ]
 
 
+@pytest.mark.sweep  # slow: runs with `pytest -m sweep` (README, Contributing)
 def test_br3_sweep_every_key_part_change_forces_run(lab):
     """BR-3 [sweep] AC-2 BR-1 BR-2: every (key part x change kind) cell, chained from one stored pass to the
     next: the status line is `stale` naming the part with the previous stored key, the next verify runs the

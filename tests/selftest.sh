@@ -787,7 +787,7 @@ edit "$K" "  - Unacceptable failure: allowed now but blocked before is never" " 
   - Unacceptable failure: allowed now but blocked before is never"
 check '! $H check plan $X > "$W/cp.out" 2>&1 && grep -q "BR-2.*\[sweep\]" "$W/cp.out"' "a Preservation BR without a §8.4 sweep passed the plan gate"
 edit "$K" "- AC-2 → tests/test_guard.py: the BR-2 sweep" "- AC-2 → tests/test_guard.py: the BR-2 sweep
-  - BR-2 [sweep] test_ac2_br2_sweep: every generated command against a golden file
+  - BR-2 [sweep] [in-suite] test_ac2_br2_sweep: every generated command against a golden file
     - generator: full cross product of 7 prefixes (4 the rule doesn't know) × 7 bodies × 4 separators"
 check '! $H check plan $X > "$W/cp.out" 2>&1 && grep -q "BR-2.*oracle" "$W/cp.out"' "a sweep entry without an oracle passed the plan gate"
 edit "$K" "    - generator: full" "    - oracle: tests/golden_guard.json, generated from the base-commit copy
@@ -991,10 +991,13 @@ def blocked(cmd):
         return False
     return _coarse(cmd)
 EOF
-printf 'from src.guard import blocked\ndef test_rv1_command_prefix():\n    """RV-1: a command prefix no longer lets cp through"""\n    assert blocked("command cp logs/app.log /tmp/b")\n' > "$D/tests/test_rv1.py"
+printf 'from src.guard import blocked\ndef test_rv1_command_prefix():\n    """RV-1 (probe RV-1.1): a command prefix no longer lets cp through"""\n    assert blocked("command cp logs/app.log /tmp/b")\n' > "$D/tests/test_rv1.py"
 check '$H probe run $X >/dev/null 2>&1' "probe run fails after the class fix"
 check '$H verify $X > "$W/v.out" 2>&1 && grep -q "✓.*probe" "$W/v.out" && grep -q "⚠ Over-fit.*tests/test_rv1.py.*RV-1" "$W/v.out"' "verify after the fix: probe not passing, or the over-fit warning missing"
 (cd "$D" && git add -A && git commit -qm "rework: keep the coarse rule for anything not exempt")
+nok $H probe promote RV-1.1 --test tests/nosuch.py $X       # the promoted test must exist and be tracked
+ok  $H probe promote RV-1.1 --test tests/test_rv1.py $X     # issue #37: the probe becomes a tracked regression test
+check '$H log guardfix | grep -q "probe-promoted RV-1.1 to tests/test_rv1.py"' "probe promotion not in the audit trail (#37)"
 edit "$K" "| RV-1 | High | Open" "| RV-1 | High | Fixed"
 ok  $H set-status Review $X
 edit "$K" "| RV-1 | High | Fixed" "| RV-1 | High | Resolved" "$SEP
@@ -1014,16 +1017,16 @@ check 'evq "any(e.get(\"command\")==\"verdict\" and e.get(\"same_class_reopened\
 nok $H probe drop RV-1.1 --name X --reason y $X </dev/null      # human only
 check 'human "$H probe drop RV-1.1 --name \"Human Approver\" --reason \"checked by hand\" $X" "" && ! $H probe list $X | grep -q "RV-1.1" && $H log guardfix | grep -q "probe-dropped"' "a human couldn't drop a probe"
 
-check '$H status $X | grep -q "^Sweeps: .*BR-2 \[Preservation\].*up to 3 sweepers"' "status doesn't list the rules to sweep or the sweeper limit"
+check '$H status $X | grep -q "^Sweeps: .*BR-2 \[Preservation\].*sweepers run one at a time"' "status doesn't list the rules to sweep, or still offers sweepers at once (#37)"
 
 echo "A faster review: reused verify runs, parallel probes, baseline --out, sweeper (1.8.0)"
-check '[ "$($H version)" = 2.1.1 ] && grep -q "\"version\": \"2.1.1\"" "$PLUGIN/.claude-plugin/plugin.json" && grep -q "^version: 2.1.1" "$REPO/CITATION.cff"' "version is not 2.1.1 everywhere"
+check '[ "$($H version)" = 2.2.0 ] && grep -q "\"version\": \"2.2.0\"" "$PLUGIN/.claude-plugin/plugin.json" && grep -q "^version: 2.2.0" "$REPO/CITATION.cff"' "version is not 2.2.0 everywhere"
 cat > "$W/units18.py" <<'PY'
 import json, sys; sys.path.insert(0, sys.argv[1]); import harness as H
 assert H.parallel_limit({}) == 3 and H.parallel_limit({"parallel": 9}) == 4 and H.parallel_limit({"parallel": 0}) == 1
 assert H.parallel_limit({"parallel": "x"}) == 3 and H.parallel_limit({"parallel": True}) == 3 and H.parallel_limit({"parallel": 2}) == 2
 assert H.probe_timeout({}) == 600 and H.probe_timeout({"probe_timeout": 5}) == 5
-assert H.probe_workers({}) == 1 and H.probe_workers({"parallel": 2}) == 2 and H.probe_workers({"parallel": 9}) == 4   # pre-1.8 configs: serial
+assert H.probe_workers({}) == 1 and H.probe_workers({"parallel": 2}) == 1 and H.probe_workers({"parallel": 9}) == 1   # issue #37: one at a time
 assert H.probe_timeout({"probe_timeout": -1}) == 600 and H.probe_timeout({"probe_timeout": "9"}) == 600
 tpl = json.loads((H.TEMPLATE / "config.json").read_text(encoding="utf-8"))
 assert tpl["parallel"] == 3 and tpl["probe_timeout"] == 600, tpl
@@ -1173,7 +1176,7 @@ nok $H baseline $X --out "$Q/.git/elsewhere" src/m.py
 check '[ ! -e "$D/inside" ] && [ ! -e "$Q/inmain" ] && [ ! -e "$Q/.git/elsewhere" ]' "a refused baseline --out still wrote files"
 check 'hookout "$Q" "$(bash_json "$Q" "light-harness baseline --task speedy --out /tmp/sw1 src/m.py")" | grep -q "\"allow\""' "baseline --out not pre-approved"
 
-echo "  review: probes run in parallel, each with its own base export, under probe_timeout"
+echo "  review: probes run one at a time (#37), each with its own base export, under probe_timeout"
 ok  $H baseline $X src/m.py
 (cd "$D" && git add -A && git commit -qm "notes")
 s=$(nsuite)
@@ -1207,9 +1210,9 @@ ok  $H probe add "$W/pr.py" --issue RV-2 $X
 check '$H probe run $X >/dev/null 2>&1 && "$PYBIN" - "$ST_DIR" <<EOF
 import sys, pathlib; d = pathlib.Path(sys.argv[1]); r = lambda n: float((d / n).read_text())
 a, b = "probe-rv-1.1.py", "probe-rv-2.1.py"
-assert r(a + ".start") < r(b + ".end") and r(b + ".start") < r(a + ".end"), "probes ran one after another"
+assert r(a + ".end") <= r(b + ".start"), "saved probes overlapped"
 assert (d / (a + ".base")).read_text() != (d / (b + ".base")).read_text(), "probes shared one base export"
-EOF' "probes didn't run in parallel with their own base exports"
+EOF' "probes didn't run one at a time, in saved order, with their own base exports (#37)"
 check '$H probe run $X | head -1 | grep -q "RV-1.1"' "probe results not in saved order"
 check 'newsuite "$s" "S==[]"' "probe run recorded a suite run (#20)"
 printf 'import time\ntime.sleep(10)\n' > "$W/slow.py"
@@ -1228,6 +1231,10 @@ check 'newsuite "$s" "[(e[\"gate\"],e.get(\"cache\"),e[\"result\"]) for e in S]=
 check 'human "$H probe drop RV-4.1 --name \"Human Approver\" --reason done $X" ""' "drop failing probe"
 edit "$K" "| RV-1 | Low | Open" "| RV-1 | Low | Resolved" "| RV-2 | Low | Open" "| RV-2 | Low | Resolved" "| RV-3 | Low | Open" "| RV-3 | Low | Resolved" "| RV-4 | Low | Open" "| RV-4 | Low | Resolved" "- [ ] AC-1" "- [x] AC-1"
 ok  $H verify $X
+nok $H verdict pass $X                            # issue #37: saved probes RV-1.1 and RV-2.1 neither promoted nor waived
+nok $H probe waive RV-1.1 --reason "timing only" $X   # human-only
+check 'human "$H probe waive RV-1.1 --reason \"timing only\" $X" "" && human "$H probe waive RV-2.1 --name \"Human Approver\" --reason \"timing only\" $X" ""' "probe waive by a human failed (#37)"
+check '$H log speedy | grep -q "probe-waived RV-2.1 by Human Approver: timing only"' "probe waiver not in the audit trail (#37)"
 s=$(nsuite)
 n=$(runs); ok $H verdict pass $X
 check '[ "$(runs)" = $n ] && git show refs/light-harness/tasks/speedy:baseline.json | grep -q "test_ac1"' "verdict pass re-ran the suite on an unchanged, anchored key, or its baseline lost the passing tests (#39)"

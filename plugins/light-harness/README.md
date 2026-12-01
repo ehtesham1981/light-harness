@@ -9,10 +9,10 @@ Install:
 ```
 
 Commands: `/light-harness:task-init`, `/light-harness:task-plan`, `/light-harness:task-implement`, `/light-harness:task-review`.
-Subagents: `light-harness:explorer`, `light-harness:test-author`, `light-harness:reviewer`, `light-harness:sweeper` (sweeps input-space rules in parallel with the reviewer; `parallel` in the task config, default 3, at most 4).
+Subagents: `light-harness:explorer`, `light-harness:test-author`, `light-harness:reviewer`, `light-harness:sweeper` (sweeps input-space rules beside the reviewer, one sweeper after another, each sweep through `light-harness sweep-run --`).
 Review speed (1.8):
 - `verify` reuses a passing run of the suite and probes for as long as its key (code, locked tests, probes, config, harness version and the run environment) is unchanged, however old it is; it says `cached, key <12 hex>`, and `status` shows it too. `verify --fresh` re-runs.
-- Saved probes run in parallel under `probe_timeout`.
+- Saved probes run one at a time under `probe_timeout`.
 - `baseline --out <dir>` (a new or empty folder) gives each sweeper its own base copies.
 Parallel tasks share the machine (2.0):
 - Suite and probe runs take a machine-wide run slot (`git config --global lightharness.slots N`, default cores ÷ 8) and wait, saying who is ahead, when all are taken. `{concurrency}` in `test_cmd` becomes cores ÷ slots; slots alone doesn't cap how many test files one run starts, so the gates warn when a parallel runner has no `{concurrency}`.
@@ -20,12 +20,18 @@ Parallel tasks share the machine (2.0):
 - A suite past `suite_timeout` (default 3600 s) is killed with its process tree and fails the gate with exit 124. A killed run's lock or slot is taken over at once on every OS, and its orphaned suite is stopped.
 - Each run gets its own empty TEMP folder (`<drive>:\lh-tmp\…` on Windows, `$TMPDIR/lh/…` elsewhere), removed afterwards (one user per machine in this version; see the README).
 Verdict reuse (2.1):
-- `verdict pass` reuses the stored pass when its key is unchanged and the pass is anchored in the audit trail, and runs fresh otherwise; `verdict pass --fresh` forces a run.
-Scoped red gate:
+- `verdict pass` reuses the stored pass when its key is unchanged and the pass is anchored in the audit trail; otherwise, since 2.2.0, it refuses and runs nothing (see below); `verdict pass --fresh` forces a run.
+Task-scoped sweeps (2.2.0, #37):
+- Review is the final stage: `verdict pass` needs a passing, anchored `verify` on exactly the reviewed tree and configuration; otherwise it refuses and runs nothing (re-run `verify` and review again). `verdict pass --fresh` is the explicit opt-in to running the suite there.
+- A task's `[sweep]` tests live in its `.light-harness/sweeps/` (never committed; written before the red gate, locked by it). The red gate and `verify` run them as their own pass after the regression suite with `test_cmd_files` (the test command with a `{files}` element), e.g. pytest `["python3", "-m", "pytest", "-q", "{files}"]`, `node --test` `["node", "--test", "--test-reporter=junit", "--test-reporter-destination=.light-harness/junit.xml", "{files}"]`. `verify` checks them byte for byte against the red-gate snapshot. No later task runs them. ACs are traced to tracked tests only; a `BR-n [sweep]` tag in a tracked test is refused unless §8.4 marks the entry `[in-suite]`; `verify` fails when `test_cmd` itself ran a sweep (exclude `.light-harness/` for vitest and jest). The sweep pass runs with `{concurrency}` = 1. Each sweep test is checked one by one like the suite's (skipped, failed or gone is refused, on a reused pass too), so the sweep pass must write its junit report: the red gate refuses one that writes none.
+- One sweep at a time per machine: every sweep pass, and every sweeper's script run with `light-harness sweep-run -- <command…>`, takes the machine-wide sweep lock. `parallel` is still accepted but no longer fans sweepers or probes out.
+- Each saved probe becomes a tracked regression test before PASS (`probe promote <id> --test <path>`), or a human waives it (`probe waive <id> --reason "..."`, human-only); `verdict pass` and `finish-task` refuse until then.
+- This repo's own slow generated sweeps carry `@pytest.mark.sweep` and run with `python -m pytest -m sweep tests` (CI's `sweeps` job); the default `python -m pytest tests` keeps fast sampled cases for each (docs/sweeps.md).
+Scoped red gate (2.2.0, #31):
 - With `test_cmd_files` in the task config (the test command with a `{files}` argument, e.g. `["python3", "-m", "pytest", "-q", "{files}"]`, or for node `["node", "--test", "--test-reporter=junit", "--test-reporter-destination=<junit_path>", "{files}"]` with `junit_arg` empty), `redgate` runs only the task's own test files (a test reading a changed data file, or in a file `test_globs` doesn't match, gets no passes-on-stubs check there); every refusal still applies, and `verify` still runs the full suite and requires every test that passed before the task to pass. `metrics` counts the scoped run as `targeted`. Without it, the red gate runs the full suite.
 Guard speed (2.1.1):
 - The session start records the Python interpreter once, so the guard and the CLI skip the version probe on every call; a plain `Read` is decided in the shell without starting Python. Guard decisions are unchanged.
-Fewer questions, fewer review rounds:
+Fewer questions, fewer review rounds (2.2.0, #22):
 - Levels: §1 has `**Level:** small|standard|critical — reason`, proposed by `task-init` for you to confirm (no line = standard). `task-init` reads the request first, shows a draft with `Assumption:` labels, and asks at most 3 questions per message, each with an example and a recommended default. A `small` task allows at most 5 open questions, seeded sweeps of at most 200 cases (unless a rule is tagged `[Invariant, critical]`) and test files up to 200 KB; `critical` runs like `standard` for now.
 - Review rounds: the round (1 + times in Rework) shows in `status` and the verdict. From round 3, an issue that is neither a regression nor inside the approved sweep may be a Follow-up: it doesn't block, and the verdict prints a `gh issue create` command for it. Every Critical/High/Medium issue states `Direction: wrong result`; a more-work issue is Low. Round-1 sweep generators are frozen for later rounds.
 - The reviewer and sweeper can't write: the guard blocks their edits except the reviewer's contract edits, and `verdict pass` refuses when tracked files changed since Review began.

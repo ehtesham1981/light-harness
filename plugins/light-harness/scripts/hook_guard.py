@@ -9,7 +9,8 @@ everywhere else. Exit code 2 blocks the tool call and shows stderr to the agent;
 
 File edits (Edit, Write, MultiEdit, NotebookEdit):
   1. The task's harness files (.light-harness/, including saved probes) are off limits, except the
-     unowned sections of contract.md, and config.json before the plan is approved. So are the
+     unowned sections of contract.md, config.json before the plan is approved, and the task's sweep
+     tests in .light-harness/sweeps/ in Build/Rework before the red gate (locked after it). So are the
      base-commit copies in .light-harness-base/. Agent permissions and agents
      (harness.MACHINERY) are too, unless the approved §8.1 lists them under .claude/.
   2. In contract.md, the Status line and harness-owned blocks are never edited by hand.
@@ -160,6 +161,9 @@ BLOCK_BASH = [  # (pattern, why, only if this also matches, rule id for telemetr
      r"|\bprobe\b[^\n;&|]*?(?:^|\s)['\"\\]*d[\\'\"]*r[\\'\"]*o[\\'\"]*p['\"]*(?=\s|$)",
      "approve, unlock-tests, forget, uninstall, telemetry opt-in/opt-out and probe drop are human-only. Ask the "
      "human to run it in their own terminal.", r"light-harness|harness\.py", "human-only"),
+    (r"\bprobe\b[^\n;&|]*?(?:^|\s)['\"\\]*w[\\'\"]*a[\\'\"]*i[\\'\"]*v[\\'\"]*e['\"]*(?=\s|$)",
+     "probe waive is human-only: it decides that a saved probe isn't kept as a regression test. Ask the human "
+     "to run it in their own terminal.", r"light-harness|harness\.py", "human-only"),
     (r"\bamend-config\b",
      "amend-config is human-only: it records a config change to the approved plan. Ask the human to edit the "
      "config and run it in their own terminal.", r"light-harness|harness\.py", "human-only"),
@@ -187,7 +191,7 @@ BLOCK_BASH = [  # (pattern, why, only if this also matches, rule id for telemetr
 ]
 ASK_BASH = r"(^|[\s;&|('\"])(curl|wget|ssh|scp|psql|mysql)(\s|$|['\"])|" + GIT + r"push\b"
 LH_SAFE = (r"(status|check|set-status|redgate|verify|verdict|start-task|finish-task|tasks|show|log|metrics|"
-           r"telemetry\s+status|baseline|probe\s+(?:add|list|run)|version)\b.*")
+           r"telemetry\s+status|baseline|probe\s+(?:add|list|run|promote)|version)\b.*")
 SAFE_SEGMENT = [
     r"(\S*[/\\])?light-harness\s+" + LH_SAFE,
     r"sh\s+(\"[^\"]*light-harness\"|'[^']*light-harness')\s+" + LH_SAFE,
@@ -414,6 +418,16 @@ def edit_rules(tool: str, ti: dict, p: Path, common: Path):
         if status in PRE_APPROVAL:
             sys.exit(0)  # stack configuration is part of planning, frozen by approval
         block(f"{rel} is frozen once the plan is approved.", "config-frozen")
+    if rel.startswith(f"{H.SWEEPS}/"):
+        # the task's sweep tests (never committed): written before the red gate, locked by it
+        if H.redgate_state()[0]:
+            block(f"{rel} is a task sweep, locked by the red gate. Make the implementation satisfy it; never "
+                  "edit it. If it is genuinely wrong, log it in contract §10.3 and ask a human to run "
+                  "`light-harness unlock-tests`.", "locked-test")
+        if status not in ("Build", "Rework"):
+            block(f"status is {status}. Task sweeps may only be written in Build/Rework, before the red gate.",
+                  "stage")
+        sys.exit(0)
     if rel.startswith(f"{H.LIVE}/") and rel != f"{H.LIVE}/contract.md":
         block(f"{rel} is harness machinery. Use `light-harness ...` commands instead of editing it.", "harness-files")
     if rel.startswith(f"{H.BASE_DIR}/"):

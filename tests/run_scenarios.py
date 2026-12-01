@@ -315,10 +315,18 @@ def norm_record(e: dict) -> dict:
     return r
 
 
-def run_gate_case(snaps: dict, gate: str, result: str, work: Path, sandbox: Path) -> dict:
+def run_gate_case(snaps: dict, gate: str, result: str, work: Path, sandbox: Path, issue37: bool = False) -> dict:
+    """`issue37` (the current harness only, never the golden's base): `verdict pass` runs with `--fresh`, after a
+    human waives the review snapshot's saved probe. Issue #37 made a plain `verdict pass` on a cache miss refuse
+    without running (rule 4; `--fresh` is the opt-in to the fresh run the base made) and made it refuse while a
+    saved probe is neither promoted nor waived (rule 3)."""
     import lh_toy as T
     snap, args = GATES[gate]
     toy = T.clone(snaps[snap], work, sandbox)
+    if issue37 and gate == "verdict pass":
+        rc, out = toy.human("probe", "waive", "RV-1.1", "--reason", "issue #37: not kept")
+        assert rc == 0, out
+        args = args + ["--fresh"]
     toy.ctl(T.PROBE_CTL[result] if gate == "probe run" else T.SUITE_CTL[result])
     n0 = len(toy.suite_records())
     rc, out = toy.h(*args)
@@ -329,11 +337,11 @@ def run_gate_case(snaps: dict, gate: str, result: str, work: Path, sandbox: Path
             "lock_left": toy.lock.exists()}
 
 
-def gates_level(snaps: dict, work: Path, sandbox: Path, workers: int = 4) -> dict:
+def gates_level(snaps: dict, work: Path, sandbox: Path, workers: int = 4, issue37: bool = False) -> dict:
     sys.path.insert(0, str(HERE))
     work.mkdir(parents=True, exist_ok=True)
     with ThreadPoolExecutor(max_workers=workers) as ex:
-        futs = {f"{g} | {r}": ex.submit(run_gate_case, snaps, g, r, work / f"g{i}", sandbox)
+        futs = {f"{g} | {r}": ex.submit(run_gate_case, snaps, g, r, work / f"g{i}", sandbox, issue37)
                 for i, (g, r) in enumerate(GATE_CASES)}
         return {k: f.result() for k, f in futs.items()}
 

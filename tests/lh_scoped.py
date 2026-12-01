@@ -174,9 +174,11 @@ PRES_RULE = ("- BR-1: <rule, stated precisely enough to test>",
              "  - Oracle: x + x, as src/m.double computes it at the base commit\n"
              "  - Unacceptable failure: any other result\n"
              "  - Allowed changes: none")
+# `[in-suite]` (issue #37): these cheap sweeps stay in the tracked test file, which the plan allows only when
+# its §8.4 entry says so (a task's sweeps otherwise live in .light-harness/sweeps/).
 PRES_STRATEGY = ("- AC-1 → <unit / integration test description, examples used>",
                  "- AC-1 → tests/test_t.py: EX-1\n"
-                 "  - BR-2 [sweep] test_br2_sweep: every int in the range\n"
+                 "  - BR-2 [sweep] [in-suite] test_br2_sweep: every int in the range\n"
                  "    - generator: ints from -50 to 50, all of them\n"
                  "    - oracle: x + x")
 INV_RULE = ("- BR-1: <rule, stated precisely enough to test>",
@@ -188,7 +190,7 @@ INV_RULE = ("- BR-1: <rule, stated precisely enough to test>",
             "  - Allowed changes: none")
 INV_STRATEGY = ("- AC-1 → <unit / integration test description, examples used>",
                 "- AC-1 → tests/test_t.py: EX-1\n"
-                "  - BR-2 [sweep] test_br2_sweep: every int in the range\n"
+                "  - BR-2 [sweep] [in-suite] test_br2_sweep: every int in the range\n"
                 "    - generator: ints from -50 to 50, all of them\n"
                 "    - oracle: triple(x) % 3 == 0")
 

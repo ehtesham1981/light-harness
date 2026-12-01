@@ -90,6 +90,7 @@ class Boom(Exception):
     pass
 
 
+@pytest.mark.sweep  # slow: runs with `pytest -m sweep` (README, Contributing)
 @pytest.mark.parametrize("depth", DEPTHS)
 def test_rv26_deep_tree_never_crashes_cleanup_sweep(hroot, depth):
     """BR-9 [sweep] RV-26: generator: nesting depth {995, 1100, 1300} × what sits at the
@@ -98,8 +99,21 @@ def test_rv26_deep_tree_never_crashes_cleanup_sweep(hroot, depth):
     (BR-9 `Otherwise:`, BR-1): clean-up never raises; a run's own outcome comes out unchanged (its exception,
     not a clean-up error); the folder and its owner file are gone after the run, or after the next run's
     start for a killed run; the next run_temp works."""
+    rv26_check(hroot, depth, itertools.product(BOTTOMS, ENDS))
+
+
+@pytest.mark.parametrize("end", ENDS)
+def test_rv26_deep_tree_cleanup_regression(hroot, end):
+    """BR-9 RV-26: the fast regression cases kept in the default suite: a tree 1,100 folders deep (past the
+    Windows path limit) with a read-only file at the bottom, for each way the run ends. The full sweep runs
+    with `pytest -m sweep`."""
+    rv26_check(hroot, 1100, [("read-only-file", end)])
+
+
+def rv26_check(hroot, depth, combos):
+    combos = list(combos)
     diffs = []
-    for bottom, end in itertools.product(BOTTOMS, ENDS):
+    for bottom, end in combos:
         case = f"depth {depth} × {bottom} × {end}"
         try:
             if end == "killed":
@@ -134,7 +148,7 @@ def test_rv26_deep_tree_never_crashes_cleanup_sweep(hroot, depth):
             diffs.append(f"{case}: folder kept")
         if os.path.lexists(str(d) + ".owner"):
             diffs.append(f"{case}: owner file kept")
-    print(f"RV-26 sweep (depth {depth}): {len(BOTTOMS) * len(ENDS)} cases, {len(diffs)} differ")
+    print(f"RV-26 sweep (depth {depth}): {len(combos)} cases, {len(diffs)} differ")
     assert not diffs, "\n  ".join(diffs[:10])
 
 

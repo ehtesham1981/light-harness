@@ -29,6 +29,24 @@ jobs:
       - name: Run pytest modules
         run: python -m pytest -q tests
 
+  sweeps:
+    name: Generated sweeps (pytest -m sweep, Python ${{ matrix.python }})
+    # The slow sweeps are left out of the default pytest run (pytest.ini); they run here, on the same
+    # Pythons as the self-test (pinned runner: see the selftest job).
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.9", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install --quiet pytest
+      - name: Run the sweeps
+        run: python -m pytest -q -m sweep tests
+
   validate:
     name: Validate plugin + marketplace manifests
     runs-on: ubuntu-latest

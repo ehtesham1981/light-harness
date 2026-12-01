@@ -13,6 +13,11 @@ undoes exactly those two before comparing (tests/test_verdict_reuse.py checks th
 block's last line `Review round: N` (tests/test_review_rounds.py checks it); the gate sweep strips that line too.
 Issue #31, also later, added the red-gate block's `- Mode: full suite` line; the sweep removes exactly that
 line before comparing (tests/test_redgate_scoped.py checks it and the scoped mode).
+Issue #37, later still, made a plain `verdict pass` on a cache miss refuse without running (the fresh run is
+now opt-in, `--fresh`, with the base's `bypass` record) and made it refuse while a saved probe is neither promoted nor waived: the gate sweep
+runs the current `verdict pass` cells with `--fresh` after a human waives the snapshot's probe
+(run_scenarios.run_gate_case's `issue37`; tests/test_verdict_final.py and tests/test_probe_promote.py check
+those changes).
 """
 from __future__ import annotations
 
@@ -21,6 +26,8 @@ import os
 import re
 import sys
 from pathlib import Path
+
+import pytest
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -71,6 +78,7 @@ def _without_issue31_changes(rec: dict) -> dict:
     return dict(rec, blocks=blocks)
 
 
+@pytest.mark.sweep  # slow: runs with `pytest -m sweep` (README, Contributing)
 def test_br7_run_tests_sweep(tmp_path):
     """AC-4 EX-4 BR-7 [sweep]: run_tests level, full cross product of 13 test_cmd shapes (pytest, node --test,
     py, sh -c wrapper, npx jest, braces {x} / {} / {path} / {concurrency_x}, near misses of the placeholder,
@@ -111,7 +119,7 @@ def test_br7_gates_sweep(tmp_path, tmp_path_factory):
     warning line may be added."""
     base = tmp_path_factory.getbasetemp()
     snaps = T.chain(base, "new")
-    got = RS.gates_level(snaps, tmp_path / "gates", base)
+    got = RS.gates_level(snaps, tmp_path / "gates", base, issue37=True)
     keys = [f"{g} | {r}" for g, r in RS.GATE_CASES]
     assert len(keys) == 20 and sorted(GOLDEN["gates"]) == sorted(keys)
     diffs = []
