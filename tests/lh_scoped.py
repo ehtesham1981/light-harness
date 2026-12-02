@@ -17,7 +17,9 @@ file arguments the harness passes, so a test can tell which files a gate ran:
   ignored (so an option's value must be joined with `=`, never a separate argument). A test that raises an
   exception named `Skipped` is skipped; a file that fails to import is a collection error (exit 2).
   Existing tests: `tests/test_old.py`, `tests/test_other.py`; plus `tests/helpers.py` (no tests).
-  "fake-nobase" is the same runner with no tests at all before the task, so no baseline is recorded.
+  "fake-nobase" is the same runner with no tests at all before the task (with test_cmd_files set, an
+  empty baseline is recorded, #56). "fake-skip" adds `tests/test_plat.py::test_posix_only`, an existing
+  test that always skips (like a platform-specific skip, #56).
 - "node": a real `node --test` suite (only built where node is installed). Every node test file appends
   its own name to `LHT_ARGV` when it is loaded, so a test can see which files a gate ran.
 
@@ -149,6 +151,13 @@ def test_double():
     assert double(2) == 4
 '''
 HELPERS = "def two():\n    return 2\n"
+FAKE_PLATFORM_SKIP = '''class Skipped(Exception):
+    pass
+
+
+def test_posix_only():
+    raise Skipped("needs POSIX signals")
+'''
 FAKE_OTHER = '''from src.m import double
 
 
@@ -203,6 +212,8 @@ def _repo_files(kind: str) -> dict:
     if kind == "fake":
         return {"run_files.py": FILES_RUNNER, "src/__init__.py": "", "src/m.py": M_PY,
                 "tests/test_old.py": FAKE_OLD, "tests/test_other.py": FAKE_OTHER, "tests/helpers.py": HELPERS}
+    if kind == "fake-skip":  # #56: an existing test that skips by design (e.g. on this platform)
+        return {**_repo_files("fake"), "tests/test_plat.py": FAKE_PLATFORM_SKIP}
     if kind == "fake-nobase":
         return {"run_files.py": FILES_RUNNER, "src/__init__.py": "", "src/m.py": M_PY}
     if kind == "node":
@@ -214,7 +225,7 @@ def _config(kind: str, scoped: bool) -> dict:
     if kind == "py":
         cfg = {"test_cmd": ["python", "run_pytest.py", "-q"]}
         files = ["python", "run_pytest.py", "-q", "{files}"]
-    elif kind in ("fake", "fake-nobase"):
+    elif kind in ("fake", "fake-nobase", "fake-skip"):
         cfg = {"test_cmd": ["python", "run_files.py", "--test"]}
         files = ["python", "run_files.py", "--test", "{files}"]
     else:  # node: reporter flags before the files (node takes everything after the first file as a file)
@@ -235,6 +246,10 @@ FLAVOURS = {
     "fake-scoped-inv": ("fake", True, "new", "Invariant"),
     "fake-scoped-pres": ("fake", True, "new", "Preservation"),
     "fake-nobase-scoped": ("fake-nobase", True, "new", None),
+    "fake-nobase-default": ("fake-nobase", False, "new", None),
+    "fake-scoped-tfg": ("fake", True, "new", None),  # plus test_file_globs (#56), set before approval
+    "fake-skip-scoped": ("fake-skip", True, "new", None),
+    "fake-skip-default": ("fake-skip", False, "new", None),
     "node-scoped": ("node", True, "new", None),
 }
 
@@ -260,6 +275,8 @@ def _build(root: Path, sandbox: Path, flavour: str) -> str:
         T.edit(toy.contract, *rules[0])
     cfg = json.loads(toy.config.read_text(encoding="utf-8"))
     cfg.update(_config(kind, scoped))
+    if flavour.endswith("-tfg"):
+        cfg["test_file_globs"] = ["tests/test_*.py"]
     toy.config.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
     toy.ok("set-status", "Initialize")
     T.edit(toy.contract, "| R-1 | <risk> | <L/M/H> | <L/M/H> | <mitigation> |", "| R-1 | none | L | L | none |",

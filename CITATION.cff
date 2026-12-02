@@ -10,8 +10,8 @@ authors:
   - given-names: Ehtesham
     family-names: Ahmed
     affiliation: Algomade Consulting
-version: 2.2.0
-date-released: 2026-12-01
+version: 2.2.1
+date-released: 2026-12-02
 license: Apache-2.0
 repository-code: "https://github.com/ehtesham1981/light-harness"
 url: "https://github.com/ehtesham1981/light-harness"

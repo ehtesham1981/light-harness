@@ -32,6 +32,7 @@ import collections
 import contextlib
 import datetime as dt
 import fnmatch
+import functools
 import hashlib
 import json
 import math
@@ -54,7 +55,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import telemetry  # noqa: E402
 
-__version__ = "2.2.0"
+__version__ = "2.2.1"
 telemetry.VERSION = __version__
 
 # All harness text is UTF-8 (contract, config, tool output). Never rely on the locale default:
@@ -156,6 +157,8 @@ DEFAULT_CONFIG = {
 }
 # Optional, with no default (so it is absent from DEFAULT_CONFIG): "test_cmd_files", the test command with a
 # "{files}" argument. When set, the red gate runs only the task's own test files (issue #31; scoped_cmd).
+# And "test_file_globs": which of those files the scoped red gate passes to the runner (#56; default: every
+# code file under test_globs).
 PARALLEL_MAX = 4
 
 
@@ -253,10 +256,29 @@ def load_config() -> dict:
     return cfg
 
 
+@functools.lru_cache(maxsize=512)
+def _glob_forms(g: str) -> tuple:
+    """A glob and its forms with any `**/` matching zero folders (#56), as in gitignore: fnmatch's `*`
+    already crosses `/`, but `**/` alone would need at least one real folder there."""
+    forms, todo = {g}, [g]
+    while todo:
+        cur = todo.pop()
+        i = cur.find("**/")
+        while i != -1:
+            nxt = cur[:i] + cur[i + 3:]
+            if nxt not in forms:
+                forms.add(nxt)
+                todo.append(nxt)
+            i = cur.find("**/", i + 1)
+    return tuple(sorted(forms))
+
+
 def matches(path: str, globs: list[str]) -> bool:
     name = path.rsplit("/", 1)[-1]
     for g in globs:
-        if fnmatch.fnmatch(path, g) or ("/" not in g and fnmatch.fnmatch(name, g)):
+        if "/" not in g and fnmatch.fnmatch(name, g):
+            return True
+        if any(fnmatch.fnmatch(path, f) for f in _glob_forms(g)):
             return True
     return False
 
@@ -511,26 +533,39 @@ def task_base_row():
     return None
 
 
-def _baseline_at(sha: str):
+def _baseline_at(sha: str, key: str = "passing"):
     raw = state_file(sha, "baseline.json")
     if not raw.strip():
         return None
     try:
-        return set(json.loads(raw).get("passing", []))
+        data = json.loads(raw)
     except json.JSONDecodeError:
         return None
+    if key != "passing" and key not in data:
+        return None  # a baseline recorded before this key existed
+    return set(data.get(key) or [])
 
 
-def baseline_tests():
-    """Tests that passed before this task started (earlier tasks or existing code). They must
-    keep passing, and are allowed to pass at the red gate. None if nothing was recorded."""
+def _baseline(key: str):
     base = task_base_row()
     for row in harness_log():
         if base and row[0] >= base[0]:
             break
         if row[2].startswith("harness: baseline"):
-            return _baseline_at(row[1])
-    return _baseline_at(base[1]) if base else None
+            return _baseline_at(row[1], key)
+    return _baseline_at(base[1], key) if base else None
+
+
+def baseline_tests():
+    """Tests that passed before this task started (earlier tasks or existing code). They must
+    keep passing, and are allowed to pass at the red gate. None if nothing was recorded."""
+    return _baseline("passing")
+
+
+def baseline_skipped():
+    """Tests that were skipped before this task started (e.g. platform-specific skips, #56); the red
+    gate lets them skip. None when the baseline doesn't list skips (an older baseline, or none)."""
+    return _baseline("skipped")
 
 
 def task_test_files(cfg, base=None) -> list[str]:
@@ -2953,7 +2988,8 @@ def check_plan(text: str) -> list[str]:
     if missing:
         p.append(f"ACs not covered by §8.3 steps / §8.4 test strategy: {', '.join(missing)}")
     try:
-        cmd_files_problem = test_cmd_files_problem(load_config())
+        _cfg = load_config()
+        cmd_files_problem = test_cmd_files_problem(_cfg) or test_file_globs_problem(_cfg)
     except (OSError, ValueError, TypeError, AttributeError):  # an unreadable config fails elsewhere, as before
         cmd_files_problem = None
     if cmd_files_problem:
@@ -3881,13 +3917,17 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
         if results:
             # Every red-gate test and every test that passed before the task (the baseline) must run and
             # pass, so deleting, skipping or breaking an existing test fails whichever way the red gate ran.
+            # An existing test that already skipped before the task (a platform skip, #56) may keep skipping.
             rg_ids = set(rg_meta.get("tests", []))
+            skips_ok = set(rg_meta.get("existing_skipped", []))
             for name in sorted(rg_ids | (baseline_tests() or set())):
                 what = "red-gate test" if name in rg_ids else "existing test (passed before this task)"
                 outcome = results.get(name)
                 if outcome is None:
                     green = False
                     fails.append(f"Green gate: {what} no longer runs: {name}")
+                elif outcome == "skipped" and name in skips_ok:
+                    continue
                 elif outcome != "passed":
                     green = False
                     fails.append(f"Green gate: {what} is {outcome}: {name}")
@@ -4048,15 +4088,37 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
 
 def baseline_json(source: str):
     passing = sorted(n for n, o in LAST_RESULTS.items() if o == "passed")
-    return json.dumps({"source": source, "when": now(), "passing": passing}, indent=2) + "\n", passing
+    skipped = sorted(n for n, o in LAST_RESULTS.items() if o == "skipped")
+    return json.dumps({"source": source, "when": now(), "passing": passing, "skipped": skipped},
+                      indent=2) + "\n", passing
 
 
 def ensure_baseline():
     """Record which tests already pass before this task changes any code (an existing codebase).
     Runs once per task, on entering Build; skipped when a baseline came with the task's base
-    (the finished task it builds on) or when there are no tests yet (new development)."""
+    (the finished task it builds on) or when there are no tests yet (new development). With
+    test_cmd_files set and no tests yet, an empty baseline is recorded, so the red gate runs only the
+    task's test files instead of falling back to the full suite (#56)."""
     cfg = load_config()
-    if baseline_tests() is not None or not test_files(cfg):
+    if baseline_tests() is not None:
+        return
+    if not test_files(cfg):
+        if cfg.get("test_cmd_files"):
+            body = json.dumps({"source": "no test files before this task", "when": now(), "passing": [],
+                               "skipped": []}, indent=2) + "\n"
+            record("harness: baseline (0 existing tests: no file matches test_globs)", {"baseline.json": body})
+            print("✓ Baseline: no file matches test_globs yet, so there are no existing tests "
+                  "(the red gate will run only this task's test files)")
+        return
+    # The baseline must come from before the task's tests: once a test file has changed (e.g. re-entering
+    # Build after the test-author wrote them), a new test passing on stubs would be recorded as "existing"
+    # and skip the passes-on-stubs check at the red gate (PR #57 review).
+    base = task_base_row()
+    changed = task_test_files(cfg, base) if base else []
+    if changed:
+        print(f"⚠ No baseline recorded: this task already changed test files ({', '.join(changed[:5])}"
+              f"{', …' if len(changed) > 5 else ''}), so a run now can't tell existing tests from new ones. "
+              "The red gate will run the full suite, and existing tests that pass there need --allow-passing.")
         return
     print_runner_warning(cfg)
     rc, out, results = run_suite(cfg, "baseline")
@@ -4569,6 +4631,30 @@ def cmd_status(args):
           + f"Contract:  {CONTRACT}\nNext:      {nxt}")
 
 
+def glob_hints(cfg: dict) -> list[str]:
+    """`check plan` hints about the test globs (#56): a glob of the task's own that matches no file (fnmatch's
+    `*` crosses `/`), and, for a scoped red gate without test_file_globs, files under test_globs that the
+    runner may not treat as tests (a helper run on its own leaves an id the full suite never reports)."""
+    hints, files = [], all_files()
+    own = [g for g in cfg.get("test_globs") or [] if g not in DEFAULT_CONFIG["test_globs"]]
+    tfg = cfg.get("test_file_globs") if isinstance(cfg.get("test_file_globs"), list) else []
+    for key, globs in (("test_globs", own), ("test_file_globs", tfg)):
+        dead = [g for g in globs if isinstance(g, str) and not any(matches(f, [g]) for f in files)]
+        if dead:
+            hints.append(f"{key}: {', '.join(dead)} match{'es' if len(dead) == 1 else ''} no file in the repo yet. "
+                         "Globs match like fnmatch: `*` also crosses `/`, and `**/` may match zero folders, "
+                         "so `tests/*.test.mjs` already matches tests in subfolders.")
+    if cfg.get("test_cmd_files") and not tfg:
+        odd = [f for f in test_files(cfg) if Path(f).suffix.lower() in CODE_EXT
+               and Path(f).name not in ("__init__.py", "conftest.py") and not matches(f, TEST_NAME_GLOBS)]
+        if odd:
+            hints.append("test_cmd_files is set, and test_globs matches code files that don't look like tests ("
+                         + ", ".join(odd[:5]) + (", …" if len(odd) > 5 else "") + "). If this task changes one, "
+                         "the scoped red gate runs it on its own and verify may then miss its id; set "
+                         'test_file_globs to the runner\'s test-file pattern, e.g. ["tests/*.test.mjs"].')
+    return hints
+
+
 def cmd_check(args):
     text = contract()
     probs = check_plan(text) if args.stage == "plan" else check_init(text)
@@ -4580,6 +4666,16 @@ def cmd_check(args):
             runner_warn = None
         if runner_warn:
             hints.append(runner_warn)
+        try:
+            cfg = load_config()
+            no_tests = bool(cfg.get("test_cmd_files")) and not test_files(cfg)
+            hints += glob_hints(cfg)
+        except (OSError, ValueError, TypeError, AttributeError, KeyError):
+            no_tests = False
+        if no_tests:  # #56
+            hints.append("test_cmd_files is set, but no file matches test_globs yet. Fine if all of this task's "
+                         "tests are new (an empty baseline is recorded on entering Build); if test_globs should "
+                         "match existing tests, fix it before approval.")
     TEL.update(problems=len(probs), hints=len(hints))
     if probs:
         TEL["reason"] = probs[0][:200]
@@ -4984,10 +5080,21 @@ def test_cmd_files_problem(cfg) -> str | None:
     return TEST_CMD_FILES_PROBLEM
 
 
+def test_file_globs_problem(cfg) -> str | None:
+    """Why `test_file_globs` is malformed, or None when it is absent or a non-empty list of strings (#56)."""
+    g = cfg.get("test_file_globs")
+    if g is None or (isinstance(g, list) and g and all(isinstance(x, str) and x for x in g)):
+        return None
+    return 'test_file_globs must be a non-empty list of glob strings, e.g. ["tests/*.test.mjs"]'
+
+
+TEST_NAME_GLOBS = ["test_*", "*_test.*", "*.test.*", "*.spec.*", "*_spec.*", "*Test.*", "*Tests.*"]
+
+
 def scoped_cmd(cfg) -> bool:
     """True when the config has `test_cmd_files` (#31): the red gate then runs only the task's test files.
     It must be a list of strings with a `{files}` argument, or the red gate refuses to run."""
-    problem = test_cmd_files_problem(cfg)
+    problem = test_cmd_files_problem(cfg) or test_file_globs_problem(cfg)
     if problem:
         die(problem)
     return cfg.get("test_cmd_files") is not None
@@ -5002,10 +5109,26 @@ def scoped_run_files(cfg, mine: list[str]) -> tuple[list[str], str | None]:
         return [], None
     if any(f.startswith('"') for f in mine):
         return [], "test_cmd_files is set, but a changed path came back quoted by git: running the full suite"
-    files = [f for f in mine if Path(f).suffix.lower() in CODE_EXT]
+    # test_file_globs (optional, #56): the runner's own test-file pattern, so a helper module under test_globs
+    # isn't run on its own (it would leave a file-level id the full test_cmd never reports).
+    tfg = cfg.get("test_file_globs")
+    files = [f for f in mine if Path(f).suffix.lower() in CODE_EXT and (not tfg or matches(f, tfg))]
     if not files:
         return [], "test_cmd_files is set, but this task changed no test code files: running the full suite"
     return files, None
+
+
+FULL_SUITE_FALLBACK = "\n".join([
+    "⚠ ─────────────────────────────────────────────────────────────────────────────",
+    "⚠ test_cmd_files is set, but no baseline recorded for this task: running the FULL",
+    "⚠ suite, not only this task's test files (without a baseline the red gate can't",
+    "⚠ tell existing tests from new ones). This can take much longer.",
+    "⚠ The baseline is recorded only on entering Build, before this task's tests",
+    "⚠ exist; once they are written it can't be recorded honestly, so it isn't",
+    "⚠ re-recorded later (#46). For the next task, make sure the runner writes its",
+    "⚠ junit report before entering Build. Existing tests that pass here need",
+    "⚠ --allow-passing.",
+    "⚠ ─────────────────────────────────────────────────────────────────────────────"])
 
 
 def cmd_redgate(args):
@@ -5066,13 +5189,15 @@ def cmd_redgate(args):
         print(why)
     baseline = baseline_tests()
     if run_files and baseline is None:
-        print("test_cmd_files is set, but no baseline recorded for this task: running the full suite")
+        print(FULL_SUITE_FALLBACK)
         run_files = []
     scoped = bool(run_files)
     baseline = baseline or set()
     unpassed = [f for f in mine if f not in run_files] if scoped else []
     if unpassed:
-        print("Changed test files not passed to the runner (not code files): " + ", ".join(unpassed)
+        print("Changed test files not passed to the runner (not code files"
+              + (", or not matching test_file_globs" if cfg.get("test_file_globs") else "") + "): "
+              + ", ".join(unpassed)
               + ". Tests that read them get no passes-on-stubs check here; verify runs the full suite.")
     print_runner_warning(cfg)
     rc, out, results = (run_suite(cfg, "redgate", files=run_files, scope="targeted") if scoped
@@ -5112,7 +5237,12 @@ def cmd_redgate(args):
     passing_sweeps = [n for n in passing if is_tagged_sweep(n, names)]
     passing = [n for n in passing if n not in passing_sweeps]
     broken = sorted(n for n in existing if results[n] != "passed")
-    skipped = sorted(n for r in (results, sresults) for n, o in r.items() if o == "skipped")
+    # An existing test that already skipped before this task (a platform skip, #56) may skip here too;
+    # only this task's own tests must not. A baseline without a list of skips lets none through.
+    skipped_before = baseline_skipped() or set()
+    existing_skipped = sorted(n for n, o in results.items() if o == "skipped" and n in skipped_before)
+    skipped = sorted([n for n, o in results.items() if o == "skipped" and n not in skipped_before]
+                     + [n for n, o in sresults.items() if o == "skipped"])
     errors = sorted(n for r in (results, sresults) for n, o in r.items() if o == "error")
     TEL.update(new_tests=len(set(results) - existing) + len(sresults), passing_new=len(passing), passing_sweeps=len(passing_sweeps),
                skipped=len(skipped), errored=len(errors), existing_broken=len(broken))
@@ -5135,7 +5265,9 @@ def cmd_redgate(args):
         meta["sweeps"] = snap
     if sweeps:  # checked one by one at verify, apart from `tests`
         meta["sweep_tests"] = sorted(sresults)
-    new_count = len(results) - len(existing) + len(sresults)
+    if existing_skipped:  # verify lets them keep skipping
+        meta["existing_skipped"] = existing_skipped
+    new_count = len(results) - len(existing) - len(existing_skipped) + len(sresults)
     lines = [f"**Passed** {now()} — {new_count if results else '?'} new tests, all failing against stubs"
              + (f" apart from {len(passing_sweeps)} Preservation sweep(s)." if passing_sweeps else "."),
              "- Mode: " + (f"scoped to {len(run_files)} task test file{'' if len(run_files) == 1 else 's'}" if scoped
@@ -5144,6 +5276,8 @@ def cmd_redgate(args):
              f"- ACs covered: {', '.join(acs(text))}"]
     if existing:
         lines.append(f"- Existing tests (passed before this task; must keep passing): {len(existing)}")
+    if existing_skipped:
+        lines.append(f"- Existing tests skipped before this task, allowed to skip: {', '.join(existing_skipped)}")
     if broken:
         lines.append(f"- ⚠ Existing tests failing against the stubs (must pass again at verify): {', '.join(broken)}")
     if errors:
