@@ -246,6 +246,7 @@ FLAVOURS = {
     "fake-scoped-inv": ("fake", True, "new", "Invariant"),
     "fake-scoped-pres": ("fake", True, "new", "Preservation"),
     "fake-nobase-scoped": ("fake-nobase", True, "new", None),
+    "fake-nobase-default": ("fake-nobase", False, "new", None),
     "fake-skip-scoped": ("fake-skip", True, "new", None),
     "fake-skip-default": ("fake-skip", False, "new", None),
     "node-scoped": ("node", True, "new", None),

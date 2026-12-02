@@ -91,8 +91,33 @@ def test_check_plan_hints_when_test_globs_match_nothing(base, tmp_path):
 
 
 def test_full_suite_fallback_is_loud():
-    """#56: the fallback message is a multi-line warning that names the cost and the fix."""
+    """#56: the fallback message is a multi-line warning that names the cost. It must not recommend a
+    Plan → Build reset to re-record the baseline (PR #57 review: that would record the task's own tests)."""
     lines = H.FULL_SUITE_FALLBACK.splitlines()
     assert len(lines) >= 4 and all(l.startswith("⚠") for l in lines), lines
     text = H.FULL_SUITE_FALLBACK
-    assert "FULL" in text and "set-status Plan" in text and "set-status Build" in text, text
+    assert "FULL" in text and "set-status" not in text, text
+
+
+VACUOUS = '''
+
+def test_ac1_vacuous():
+    """AC-1"""
+    assert True
+'''
+
+
+def test_no_baseline_recorded_once_task_tests_exist(base, tmp_path):
+    """PR #57 review: with no baseline at the first Build (no tests then), re-entering Build after the task's
+    tests are written must not record one from the worktree: a new test passing on stubs would become an
+    "existing" test and get past the red gate without --allow-passing."""
+    toy = S.task(base, "fake-nobase-default", tmp_path / "t")
+    assert S.gate_file(toy, "baseline.json") is None
+    S.put(toy, {"tests/test_t.py": TASK_T + VACUOUS, "src/t.py": STUB})
+    toy.ok("set-status", "Plan")
+    rc, out = toy.h("set-status", "Build")
+    assert rc == 0, out
+    assert "No baseline recorded" in out and "tests/test_t.py" in out, out
+    assert S.gate_file(toy, "baseline.json") is None
+    rc, out = toy.h("redgate")
+    assert rc != 0 and "already pass against the stubs" in out and "test_ac1_vacuous" in out, out

@@ -4087,6 +4087,16 @@ def ensure_baseline():
             print("✓ Baseline: no file matches test_globs yet, so there are no existing tests "
                   "(the red gate will run only this task's test files)")
         return
+    # The baseline must come from before the task's tests: once a test file has changed (e.g. re-entering
+    # Build after the test-author wrote them), a new test passing on stubs would be recorded as "existing"
+    # and skip the passes-on-stubs check at the red gate (PR #57 review).
+    base = task_base_row()
+    changed = task_test_files(cfg, base) if base else []
+    if changed:
+        print(f"⚠ No baseline recorded: this task already changed test files ({', '.join(changed[:5])}"
+              f"{', …' if len(changed) > 5 else ''}), so a run now can't tell existing tests from new ones. "
+              "The red gate will run the full suite, and existing tests that pass there need --allow-passing.")
+        return
     print_runner_warning(cfg)
     rc, out, results = run_suite(cfg, "baseline")
     if not results:
@@ -5051,9 +5061,11 @@ FULL_SUITE_FALLBACK = "\n".join([
     "⚠ test_cmd_files is set, but no baseline recorded for this task: running the FULL",
     "⚠ suite, not only this task's test files (without a baseline the red gate can't",
     "⚠ tell existing tests from new ones). This can take much longer.",
-    "⚠ The baseline is recorded on entering Build. If the suite's per-test results",
-    "⚠ couldn't be read then, fix the runner's junit output, then run `set-status Plan`",
-    "⚠ and `set-status Build` (the approval stays valid) before the red gate.",
+    "⚠ The baseline is recorded only on entering Build, before this task's tests",
+    "⚠ exist; once they are written it can't be recorded honestly, so it isn't",
+    "⚠ re-recorded later (#46). For the next task, make sure the runner writes its",
+    "⚠ junit report before entering Build. Existing tests that pass here need",
+    "⚠ --allow-passing.",
     "⚠ ─────────────────────────────────────────────────────────────────────────────"])
 
 
