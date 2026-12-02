@@ -1,0 +1,98 @@
+# Copyright 2026 Ehtesham Ahmed. Part of Light Harness (see NOTICE).
+# SPDX-License-Identifier: Apache-2.0
+"""Issue #56: the scoped red gate must not silently run the full suite, and existing tests that skip by
+design (e.g. platform-specific skips) must not make the red gate or verify refuse.
+
+1. With test_cmd_files set and no test file before the task, Plan → Build records an empty baseline
+   (tests/test_redgate_scoped.py checks the red gate then stays scoped); `check plan` hints about it; the
+   remaining full-suite fallback prints a loud, multi-line warning.
+2. The baseline lists the tests that skipped before the task; the red gate lets those skip (and records
+   them), verify lets them keep skipping, and a skip in any other test still refuses.
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+SCRIPTS = HERE.parent / "plugins" / "light-harness" / "scripts"
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+import harness as H  # noqa: E402
+import lh_scoped as S  # noqa: E402
+
+PLAT = "tests.test_plat::test_posix_only"
+STUB = "def triple(x):\n    raise NotImplementedError\n"
+IMPL = "def triple(x):\n    return 3 * x\n"
+TASK_T = '''def test_ac1():
+    """AC-1"""
+    from src.t import triple
+    assert triple(2) == 6
+'''
+NEW_SKIP = '''
+
+class Skipped(Exception):
+    pass
+
+
+def test_ac1_later():
+    """AC-1"""
+    raise Skipped("later")
+'''
+
+
+@pytest.fixture
+def base(tmp_path_factory):
+    return tmp_path_factory.getbasetemp()
+
+
+@pytest.mark.parametrize("flavour", ["fake-skip-default", "fake-skip-scoped"])
+def test_existing_skip_is_recorded_and_allowed_through_verify(base, tmp_path, flavour):
+    """#56: the baseline lists the existing skip; the red gate passes and names it; verify passes with it
+    still skipping. The default mode runs it at the red gate; the scoped mode doesn't but verify does."""
+    toy = S.task(base, flavour, tmp_path / "t")
+    assert S.gate_file(toy, "baseline.json")["skipped"] == [PLAT]
+    S.put(toy, {"tests/test_t.py": TASK_T, "src/t.py": STUB})
+    rc, out = toy.h("redgate")
+    assert rc == 0 and "skipped tests at red gate" not in out, out
+    meta = S.gate_file(toy, "redgate.json")
+    if flavour == "fake-skip-default":
+        assert meta["existing_skipped"] == [PLAT], meta
+        assert any("allowed to skip" in l and PLAT in l for l in toy.block("redgate").splitlines())
+    S.put(toy, {"src/t.py": IMPL})
+    rc, out = toy.h("verify")
+    assert rc == 0, out
+
+
+def test_new_skip_still_refused_with_existing_skip(base, tmp_path):
+    """#56: only the existing skip is let through; a skip in the task's own test still refuses."""
+    toy = S.task(base, "fake-skip-default", tmp_path / "t")
+    S.put(toy, {"tests/test_t.py": TASK_T + NEW_SKIP, "src/t.py": STUB})
+    rc, out = toy.h("redgate")
+    assert rc != 0, out
+    assert "skipped tests at red gate: tests.test_t::test_ac1_later" in out, out
+    assert PLAT not in out.split("skipped tests at red gate:")[1].splitlines()[0], out
+
+
+def test_check_plan_hints_when_test_globs_match_nothing(base, tmp_path):
+    """#56: `check plan` warns (without failing) when test_cmd_files is set and test_globs matches nothing.
+    The fake-nobase-scoped snapshot is in Build, past planning, but `check plan` only reads the contract."""
+    toy = S.task(base, "fake-nobase-scoped", tmp_path / "t")
+    rc, out = toy.h("check", "plan")
+    assert rc == 0, out
+    assert "⚠ test_cmd_files is set, but no file matches test_globs yet" in out, out
+    toy2 = S.task(base, "fake-scoped", tmp_path / "t2")
+    rc, out = toy2.h("check", "plan")
+    assert "no file matches test_globs" not in out, out
+
+
+def test_full_suite_fallback_is_loud():
+    """#56: the fallback message is a multi-line warning that names the cost and the fix."""
+    lines = H.FULL_SUITE_FALLBACK.splitlines()
+    assert len(lines) >= 4 and all(l.startswith("⚠") for l in lines), lines
+    text = H.FULL_SUITE_FALLBACK
+    assert "FULL" in text and "set-status Plan" in text and "set-status Build" in text, text

@@ -54,7 +54,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import telemetry  # noqa: E402
 
-__version__ = "2.2.0"
+__version__ = "2.2.1"
 telemetry.VERSION = __version__
 
 # All harness text is UTF-8 (contract, config, tool output). Never rely on the locale default:
@@ -511,26 +511,39 @@ def task_base_row():
     return None
 
 
-def _baseline_at(sha: str):
+def _baseline_at(sha: str, key: str = "passing"):
     raw = state_file(sha, "baseline.json")
     if not raw.strip():
         return None
     try:
-        return set(json.loads(raw).get("passing", []))
+        data = json.loads(raw)
     except json.JSONDecodeError:
         return None
+    if key != "passing" and key not in data:
+        return None  # a baseline recorded before this key existed
+    return set(data.get(key) or [])
 
 
-def baseline_tests():
-    """Tests that passed before this task started (earlier tasks or existing code). They must
-    keep passing, and are allowed to pass at the red gate. None if nothing was recorded."""
+def _baseline(key: str):
     base = task_base_row()
     for row in harness_log():
         if base and row[0] >= base[0]:
             break
         if row[2].startswith("harness: baseline"):
-            return _baseline_at(row[1])
-    return _baseline_at(base[1]) if base else None
+            return _baseline_at(row[1], key)
+    return _baseline_at(base[1], key) if base else None
+
+
+def baseline_tests():
+    """Tests that passed before this task started (earlier tasks or existing code). They must
+    keep passing, and are allowed to pass at the red gate. None if nothing was recorded."""
+    return _baseline("passing")
+
+
+def baseline_skipped():
+    """Tests that were skipped before this task started (e.g. platform-specific skips, #56); the red
+    gate lets them skip. None when the baseline doesn't list skips (an older baseline, or none)."""
+    return _baseline("skipped")
 
 
 def task_test_files(cfg, base=None) -> list[str]:
@@ -3881,13 +3894,17 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
         if results:
             # Every red-gate test and every test that passed before the task (the baseline) must run and
             # pass, so deleting, skipping or breaking an existing test fails whichever way the red gate ran.
+            # An existing test that already skipped before the task (a platform skip, #56) may keep skipping.
             rg_ids = set(rg_meta.get("tests", []))
+            skips_ok = set(rg_meta.get("existing_skipped", []))
             for name in sorted(rg_ids | (baseline_tests() or set())):
                 what = "red-gate test" if name in rg_ids else "existing test (passed before this task)"
                 outcome = results.get(name)
                 if outcome is None:
                     green = False
                     fails.append(f"Green gate: {what} no longer runs: {name}")
+                elif outcome == "skipped" and name in skips_ok:
+                    continue
                 elif outcome != "passed":
                     green = False
                     fails.append(f"Green gate: {what} is {outcome}: {name}")
@@ -4048,15 +4065,27 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
 
 def baseline_json(source: str):
     passing = sorted(n for n, o in LAST_RESULTS.items() if o == "passed")
-    return json.dumps({"source": source, "when": now(), "passing": passing}, indent=2) + "\n", passing
+    skipped = sorted(n for n, o in LAST_RESULTS.items() if o == "skipped")
+    return json.dumps({"source": source, "when": now(), "passing": passing, "skipped": skipped},
+                      indent=2) + "\n", passing
 
 
 def ensure_baseline():
     """Record which tests already pass before this task changes any code (an existing codebase).
     Runs once per task, on entering Build; skipped when a baseline came with the task's base
-    (the finished task it builds on) or when there are no tests yet (new development)."""
+    (the finished task it builds on) or when there are no tests yet (new development). With
+    test_cmd_files set and no tests yet, an empty baseline is recorded, so the red gate runs only the
+    task's test files instead of falling back to the full suite (#56)."""
     cfg = load_config()
-    if baseline_tests() is not None or not test_files(cfg):
+    if baseline_tests() is not None:
+        return
+    if not test_files(cfg):
+        if cfg.get("test_cmd_files"):
+            body = json.dumps({"source": "no test files before this task", "when": now(), "passing": [],
+                               "skipped": []}, indent=2) + "\n"
+            record("harness: baseline (0 existing tests: no file matches test_globs)", {"baseline.json": body})
+            print("✓ Baseline: no file matches test_globs yet, so there are no existing tests "
+                  "(the red gate will run only this task's test files)")
         return
     print_runner_warning(cfg)
     rc, out, results = run_suite(cfg, "baseline")
@@ -4580,6 +4609,15 @@ def cmd_check(args):
             runner_warn = None
         if runner_warn:
             hints.append(runner_warn)
+        try:
+            cfg = load_config()
+            no_tests = bool(cfg.get("test_cmd_files")) and not test_files(cfg)
+        except (OSError, ValueError, TypeError, AttributeError, KeyError):
+            no_tests = False
+        if no_tests:  # #56
+            hints.append("test_cmd_files is set, but no file matches test_globs yet. Fine if all of this task's "
+                         "tests are new (an empty baseline is recorded on entering Build); if test_globs should "
+                         "match existing tests, fix it before approval.")
     TEL.update(problems=len(probs), hints=len(hints))
     if probs:
         TEL["reason"] = probs[0][:200]
@@ -5008,6 +5046,17 @@ def scoped_run_files(cfg, mine: list[str]) -> tuple[list[str], str | None]:
     return files, None
 
 
+FULL_SUITE_FALLBACK = "\n".join([
+    "⚠ ─────────────────────────────────────────────────────────────────────────────",
+    "⚠ test_cmd_files is set, but no baseline recorded for this task: running the FULL",
+    "⚠ suite, not only this task's test files (without a baseline the red gate can't",
+    "⚠ tell existing tests from new ones). This can take much longer.",
+    "⚠ The baseline is recorded on entering Build. If the suite's per-test results",
+    "⚠ couldn't be read then, fix the runner's junit output, then run `set-status Plan`",
+    "⚠ and `set-status Build` (the approval stays valid) before the red gate.",
+    "⚠ ─────────────────────────────────────────────────────────────────────────────"])
+
+
 def cmd_redgate(args):
     cfg = load_config()
     text = contract()
@@ -5066,7 +5115,7 @@ def cmd_redgate(args):
         print(why)
     baseline = baseline_tests()
     if run_files and baseline is None:
-        print("test_cmd_files is set, but no baseline recorded for this task: running the full suite")
+        print(FULL_SUITE_FALLBACK)
         run_files = []
     scoped = bool(run_files)
     baseline = baseline or set()
@@ -5112,7 +5161,12 @@ def cmd_redgate(args):
     passing_sweeps = [n for n in passing if is_tagged_sweep(n, names)]
     passing = [n for n in passing if n not in passing_sweeps]
     broken = sorted(n for n in existing if results[n] != "passed")
-    skipped = sorted(n for r in (results, sresults) for n, o in r.items() if o == "skipped")
+    # An existing test that already skipped before this task (a platform skip, #56) may skip here too;
+    # only this task's own tests must not. A baseline without a list of skips lets none through.
+    skipped_before = baseline_skipped() or set()
+    existing_skipped = sorted(n for n, o in results.items() if o == "skipped" and n in skipped_before)
+    skipped = sorted([n for n, o in results.items() if o == "skipped" and n not in skipped_before]
+                     + [n for n, o in sresults.items() if o == "skipped"])
     errors = sorted(n for r in (results, sresults) for n, o in r.items() if o == "error")
     TEL.update(new_tests=len(set(results) - existing) + len(sresults), passing_new=len(passing), passing_sweeps=len(passing_sweeps),
                skipped=len(skipped), errored=len(errors), existing_broken=len(broken))
@@ -5135,7 +5189,9 @@ def cmd_redgate(args):
         meta["sweeps"] = snap
     if sweeps:  # checked one by one at verify, apart from `tests`
         meta["sweep_tests"] = sorted(sresults)
-    new_count = len(results) - len(existing) + len(sresults)
+    if existing_skipped:  # verify lets them keep skipping
+        meta["existing_skipped"] = existing_skipped
+    new_count = len(results) - len(existing) - len(existing_skipped) + len(sresults)
     lines = [f"**Passed** {now()} — {new_count if results else '?'} new tests, all failing against stubs"
              + (f" apart from {len(passing_sweeps)} Preservation sweep(s)." if passing_sweeps else "."),
              "- Mode: " + (f"scoped to {len(run_files)} task test file{'' if len(run_files) == 1 else 's'}" if scoped
@@ -5144,6 +5200,8 @@ def cmd_redgate(args):
              f"- ACs covered: {', '.join(acs(text))}"]
     if existing:
         lines.append(f"- Existing tests (passed before this task; must keep passing): {len(existing)}")
+    if existing_skipped:
+        lines.append(f"- Existing tests skipped before this task, allowed to skip: {', '.join(existing_skipped)}")
     if broken:
         lines.append(f"- ⚠ Existing tests failing against the stubs (must pass again at verify): {', '.join(broken)}")
     if errors:

@@ -270,23 +270,19 @@ def test_scoped_red_gate_passes_only_code_files(base, tmp_path):
     assert "- Mode: scoped to 2 task test files" in block_lines(toy), block_lines(toy)
 
 
-def test_scoped_red_gate_without_baseline_runs_full_suite(base, tmp_path):
-    """issue #31 (decision B): with test_cmd_files set but no baseline recorded (the repo had no tests when
-    the task entered Build, so `baseline_tests()` is None), the red gate can't tell existing tests from new
-    ones and runs the full suite: stdout says `no baseline recorded`, the mode line is `- Mode: full suite`,
-    the suite record's scope is `full`, and redgate.json has no `mode` / `files` keys."""
+def test_scoped_red_gate_with_no_tests_before_task_stays_scoped(base, tmp_path):
+    """issue #56 (replaces #31's decision B for this case): with test_cmd_files set and no file matching
+    test_globs when the task entered Build, an empty baseline is recorded, so the red gate runs only the
+    task's test files instead of silently falling back to the full suite."""
     toy = S.task(base, "fake-nobase-scoped", tmp_path / "t")
-    assert S.gate_file(toy, "baseline.json") is None
+    assert S.gate_file(toy, "baseline.json") == {**S.gate_file(toy, "baseline.json"), "passing": [], "skipped": []}
     S.put(toy, {"tests/test_t.py": FAKE_T, "src/t.py": PY_STUB})
     rc, out, err = toy.run_split("redgate")
     assert rc == 0, out + err
-    assert "no baseline recorded" in out, (out, err)
-    assert [files_of(r) for r in S.runs(toy)] == [[]], S.runs(toy)
-    lines = block_lines(toy)
-    assert "- Mode: full suite" in lines and not any("scoped to" in l for l in lines), lines
-    assert [r.get("scope") for r in redgate_records(toy)] == ["full"]
-    meta = S.gate_file(toy, "redgate.json")
-    assert set(meta) == RG_KEYS, sorted(meta)
+    assert "no baseline recorded" not in out, (out, err)
+    assert [files_of(r) for r in S.runs(toy)] == [["tests/test_t.py"]], S.runs(toy)
+    assert "- Mode: scoped to 1 task test file" in block_lines(toy), block_lines(toy)
+    assert [r.get("scope") for r in redgate_records(toy)] == ["targeted"]
 
 
 def test_scoped_red_gate_rejects_bad_test_cmd_files(base, tmp_path):
