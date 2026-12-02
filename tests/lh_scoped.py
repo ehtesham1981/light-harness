@@ -247,6 +247,7 @@ FLAVOURS = {
     "fake-scoped-pres": ("fake", True, "new", "Preservation"),
     "fake-nobase-scoped": ("fake-nobase", True, "new", None),
     "fake-nobase-default": ("fake-nobase", False, "new", None),
+    "fake-scoped-tfg": ("fake", True, "new", None),  # plus test_file_globs (#56), set before approval
     "fake-skip-scoped": ("fake-skip", True, "new", None),
     "fake-skip-default": ("fake-skip", False, "new", None),
     "node-scoped": ("node", True, "new", None),
@@ -274,6 +275,8 @@ def _build(root: Path, sandbox: Path, flavour: str) -> str:
         T.edit(toy.contract, *rules[0])
     cfg = json.loads(toy.config.read_text(encoding="utf-8"))
     cfg.update(_config(kind, scoped))
+    if flavour.endswith("-tfg"):
+        cfg["test_file_globs"] = ["tests/test_*.py"]
     toy.config.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
     toy.ok("set-status", "Initialize")
     T.edit(toy.contract, "| R-1 | <risk> | <L/M/H> | <L/M/H> | <mitigation> |", "| R-1 | none | L | L | none |",

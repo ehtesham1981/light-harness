@@ -99,6 +99,74 @@ def test_full_suite_fallback_is_loud():
     assert "FULL" in text and "set-status" not in text, text
 
 
+HELPER = "def three():\n    return 3\n"
+
+
+def test_test_file_globs_keep_helpers_out_of_the_scoped_run(base, tmp_path):
+    """#56 (comment): with test_file_globs set, a changed helper module under test_globs is locked but not
+    passed to the runner, so its file-level id can't reach the red-gate record; verify then passes."""
+    toy = S.task(base, "fake-scoped-tfg", tmp_path / "t")
+    S.put(toy, {"tests/test_t.py": TASK_T, "tests/t_helpers.py": HELPER, "src/t.py": STUB})
+    rc, out = toy.h("redgate")
+    assert rc == 0, out
+    assert "not matching test_file_globs" in out and "tests/t_helpers.py" in out, out
+    run, = S.runs(toy)
+    assert [a for a in run["argv"] if not a.startswith("-")] == ["tests/test_t.py"], run
+    assert "tests/t_helpers.py" in toy.block("redgate"), toy.block("redgate")  # still locked
+    S.put(toy, {"src/t.py": IMPL})
+    rc, out = toy.h("verify")
+    assert rc == 0, out
+
+
+def test_check_plan_hints_about_helpers_without_test_file_globs(base, tmp_path):
+    """#56 (comment): scoped mode without test_file_globs, and tests/helpers.py under test_globs: hinted."""
+    toy = S.task(base, "fake-scoped", tmp_path / "t")
+    rc, out = toy.h("check", "plan")
+    assert rc == 0 and "don't look like tests (tests/helpers.py)" in out, out
+    toy2 = S.task(base, "fake-scoped-tfg", tmp_path / "t2")
+    rc, out = toy2.h("check", "plan")
+    assert "don't look like tests" not in out, out
+
+
+@pytest.mark.parametrize("value", [[], "tests/*", [""], [1]])
+def test_test_file_globs_problem(value):
+    assert H.test_file_globs_problem({"test_file_globs": value})
+    assert H.test_file_globs_problem({}) is None
+    assert H.test_file_globs_problem({"test_file_globs": ["tests/*.test.mjs"]}) is None
+
+
+@pytest.mark.parametrize("path,glob,want", [
+    ("tests/a.test.mjs", "tests/**/*.test.mjs", True),      # **/ matches zero folders (new)
+    ("tests/x/a.test.mjs", "tests/**/*.test.mjs", True),
+    ("tests/x/y/a.test.mjs", "tests/**/*.test.mjs", True),
+    ("a.py", "**/*.py", True),                               # new
+    ("src/a.py", "**/*.py", True),
+    ("tests/a.test.mjs", "tests/*.test.mjs", True),
+    ("tests/x/a.test.mjs", "tests/*.test.mjs", True),        # fnmatch's * crosses /
+    ("src/a.test.mjs", "tests/**/*.test.mjs", False),
+    ("tests/a.mjs", "tests/**/*.test.mjs", False),
+    ("a/b/c.py", "a/**/**/c.py", True),
+])
+def test_matches_double_star(path, glob, want):
+    assert H.matches(path, [glob]) is want
+
+
+def test_matches_only_adds_matches():
+    """#56: the `**/` change only adds matches: a sampled sweep of paths and globs against plain fnmatch
+    (the old rule) never loses one."""
+    import fnmatch
+    import random
+    rng = random.Random(56)
+    parts = ["a", "b", "tests", "x.py", "t.test.mjs", "**", "*", "*.py", "t?.py"]
+    for _ in range(3000):
+        path = "/".join(rng.choice(["a", "b", "tests", "x.py", "t.test.mjs", "t1.py"]) for _ in range(rng.randint(1, 4)))
+        glob = "/".join(rng.choice(parts) for _ in range(rng.randint(1, 4)))
+        name = path.rsplit("/", 1)[-1]
+        old = fnmatch.fnmatch(path, glob) or ("/" not in glob and fnmatch.fnmatch(name, glob))
+        if old:
+            assert H.matches(path, [glob]), (path, glob)
+
+
 VACUOUS = '''
 
 def test_ac1_vacuous():

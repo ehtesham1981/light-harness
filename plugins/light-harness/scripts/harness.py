@@ -32,6 +32,7 @@ import collections
 import contextlib
 import datetime as dt
 import fnmatch
+import functools
 import hashlib
 import json
 import math
@@ -156,6 +157,8 @@ DEFAULT_CONFIG = {
 }
 # Optional, with no default (so it is absent from DEFAULT_CONFIG): "test_cmd_files", the test command with a
 # "{files}" argument. When set, the red gate runs only the task's own test files (issue #31; scoped_cmd).
+# And "test_file_globs": which of those files the scoped red gate passes to the runner (#56; default: every
+# code file under test_globs).
 PARALLEL_MAX = 4
 
 
@@ -253,10 +256,29 @@ def load_config() -> dict:
     return cfg
 
 
+@functools.lru_cache(maxsize=512)
+def _glob_forms(g: str) -> tuple:
+    """A glob and its forms with any `**/` matching zero folders (#56), as in gitignore: fnmatch's `*`
+    already crosses `/`, but `**/` alone would need at least one real folder there."""
+    forms, todo = {g}, [g]
+    while todo:
+        cur = todo.pop()
+        i = cur.find("**/")
+        while i != -1:
+            nxt = cur[:i] + cur[i + 3:]
+            if nxt not in forms:
+                forms.add(nxt)
+                todo.append(nxt)
+            i = cur.find("**/", i + 1)
+    return tuple(sorted(forms))
+
+
 def matches(path: str, globs: list[str]) -> bool:
     name = path.rsplit("/", 1)[-1]
     for g in globs:
-        if fnmatch.fnmatch(path, g) or ("/" not in g and fnmatch.fnmatch(name, g)):
+        if "/" not in g and fnmatch.fnmatch(name, g):
+            return True
+        if any(fnmatch.fnmatch(path, f) for f in _glob_forms(g)):
             return True
     return False
 
@@ -2966,7 +2988,8 @@ def check_plan(text: str) -> list[str]:
     if missing:
         p.append(f"ACs not covered by §8.3 steps / §8.4 test strategy: {', '.join(missing)}")
     try:
-        cmd_files_problem = test_cmd_files_problem(load_config())
+        _cfg = load_config()
+        cmd_files_problem = test_cmd_files_problem(_cfg) or test_file_globs_problem(_cfg)
     except (OSError, ValueError, TypeError, AttributeError):  # an unreadable config fails elsewhere, as before
         cmd_files_problem = None
     if cmd_files_problem:
@@ -4608,6 +4631,30 @@ def cmd_status(args):
           + f"Contract:  {CONTRACT}\nNext:      {nxt}")
 
 
+def glob_hints(cfg: dict) -> list[str]:
+    """`check plan` hints about the test globs (#56): a glob of the task's own that matches no file (fnmatch's
+    `*` crosses `/`), and, for a scoped red gate without test_file_globs, files under test_globs that the
+    runner may not treat as tests (a helper run on its own leaves an id the full suite never reports)."""
+    hints, files = [], all_files()
+    own = [g for g in cfg.get("test_globs") or [] if g not in DEFAULT_CONFIG["test_globs"]]
+    tfg = cfg.get("test_file_globs") if isinstance(cfg.get("test_file_globs"), list) else []
+    for key, globs in (("test_globs", own), ("test_file_globs", tfg)):
+        dead = [g for g in globs if isinstance(g, str) and not any(matches(f, [g]) for f in files)]
+        if dead:
+            hints.append(f"{key}: {', '.join(dead)} match{'es' if len(dead) == 1 else ''} no file in the repo yet. "
+                         "Globs match like fnmatch: `*` also crosses `/`, and `**/` may match zero folders, "
+                         "so `tests/*.test.mjs` already matches tests in subfolders.")
+    if cfg.get("test_cmd_files") and not tfg:
+        odd = [f for f in test_files(cfg) if Path(f).suffix.lower() in CODE_EXT
+               and Path(f).name not in ("__init__.py", "conftest.py") and not matches(f, TEST_NAME_GLOBS)]
+        if odd:
+            hints.append("test_cmd_files is set, and test_globs matches code files that don't look like tests ("
+                         + ", ".join(odd[:5]) + (", …" if len(odd) > 5 else "") + "). If this task changes one, "
+                         "the scoped red gate runs it on its own and verify may then miss its id; set "
+                         'test_file_globs to the runner\'s test-file pattern, e.g. ["tests/*.test.mjs"].')
+    return hints
+
+
 def cmd_check(args):
     text = contract()
     probs = check_plan(text) if args.stage == "plan" else check_init(text)
@@ -4622,6 +4669,7 @@ def cmd_check(args):
         try:
             cfg = load_config()
             no_tests = bool(cfg.get("test_cmd_files")) and not test_files(cfg)
+            hints += glob_hints(cfg)
         except (OSError, ValueError, TypeError, AttributeError, KeyError):
             no_tests = False
         if no_tests:  # #56
@@ -5032,10 +5080,21 @@ def test_cmd_files_problem(cfg) -> str | None:
     return TEST_CMD_FILES_PROBLEM
 
 
+def test_file_globs_problem(cfg) -> str | None:
+    """Why `test_file_globs` is malformed, or None when it is absent or a non-empty list of strings (#56)."""
+    g = cfg.get("test_file_globs")
+    if g is None or (isinstance(g, list) and g and all(isinstance(x, str) and x for x in g)):
+        return None
+    return 'test_file_globs must be a non-empty list of glob strings, e.g. ["tests/*.test.mjs"]'
+
+
+TEST_NAME_GLOBS = ["test_*", "*_test.*", "*.test.*", "*.spec.*", "*_spec.*", "*Test.*", "*Tests.*"]
+
+
 def scoped_cmd(cfg) -> bool:
     """True when the config has `test_cmd_files` (#31): the red gate then runs only the task's test files.
     It must be a list of strings with a `{files}` argument, or the red gate refuses to run."""
-    problem = test_cmd_files_problem(cfg)
+    problem = test_cmd_files_problem(cfg) or test_file_globs_problem(cfg)
     if problem:
         die(problem)
     return cfg.get("test_cmd_files") is not None
@@ -5050,7 +5109,10 @@ def scoped_run_files(cfg, mine: list[str]) -> tuple[list[str], str | None]:
         return [], None
     if any(f.startswith('"') for f in mine):
         return [], "test_cmd_files is set, but a changed path came back quoted by git: running the full suite"
-    files = [f for f in mine if Path(f).suffix.lower() in CODE_EXT]
+    # test_file_globs (optional, #56): the runner's own test-file pattern, so a helper module under test_globs
+    # isn't run on its own (it would leave a file-level id the full test_cmd never reports).
+    tfg = cfg.get("test_file_globs")
+    files = [f for f in mine if Path(f).suffix.lower() in CODE_EXT and (not tfg or matches(f, tfg))]
     if not files:
         return [], "test_cmd_files is set, but this task changed no test code files: running the full suite"
     return files, None
@@ -5133,7 +5195,9 @@ def cmd_redgate(args):
     baseline = baseline or set()
     unpassed = [f for f in mine if f not in run_files] if scoped else []
     if unpassed:
-        print("Changed test files not passed to the runner (not code files): " + ", ".join(unpassed)
+        print("Changed test files not passed to the runner (not code files"
+              + (", or not matching test_file_globs" if cfg.get("test_file_globs") else "") + "): "
+              + ", ".join(unpassed)
               + ". Tests that read them get no passes-on-stubs check here; verify runs the full suite.")
     print_runner_warning(cfg)
     rc, out, results = (run_suite(cfg, "redgate", files=run_files, scope="targeted") if scoped
