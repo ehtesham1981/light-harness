@@ -326,7 +326,7 @@ Telemetry never changes a gate's outcome. If an event can't be written or sent, 
   - `parallel` (1 to 4);
   - `suite_timeout` and `probe_timeout`: lowered freely, raised up to 3× the value approved with the plan. `verify` lists every raised timeout so the reviewer checks probes and tests that rely on it.
 
-  Anything else (other `test_cmd` arguments such as filters or paths, `test_globs`, `protected_globs`, `red_exit_codes`, `junit_arg`, reporters) is refused with the field named, and needs `set-status Plan` and a new approval. The amendment is recorded in the audit trail (`config-amended by <name>: <changes> — <reason>`, with the new config) and in the contract's approval block; `verify` then compares the config with it. A new `approve` replaces earlier amendments.
+  Anything else (other `test_cmd` arguments such as filters or paths, `test_globs`, `protected_globs`, `red_exit_codes`, `junit_arg`, reporters) is refused with the field named, and needs `set-status Plan` and a new approval. The audit event (`config-amended by <name>: <changes> — <reason>`) records the new config and appends the amendment to the approval note in the contract snapshot. `verify` uses the config from that event. A new `approve` replaces earlier amendments.
 
 ### Sharing the machine between parallel tasks
 

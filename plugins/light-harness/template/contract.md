@@ -2,7 +2,7 @@
 
 Status: Draft
 
-> This file is the single source of truth for the task. Sections 1–8 form the **plan region**: once the plan is approved, any edit there invalidates the approval.
+> Sections 1–8 form the **plan region**. Changes to the approved plan require fresh approval. The task’s audit trail records approvals and config amendments.
 > Blocks marked `harness:` (Status line, approval, red gate, verification, verdict, status log) are owned by the `light-harness` command. Agents must never edit them by hand.
 
 <!-- harness:plan -->
@@ -123,7 +123,7 @@ Use `Build` or `Review` for the stage. Put each rule's exploratory tests in its 
 
 ## 9. Plan Approval
 <!-- harness:approval -->
-_Not approved. A human runs `light-harness approve --task <name> --name "Full Name"` in their own terminal._
+_Check the current approval with `light-harness status` and its history with `light-harness log --task <name>`. A human runs `light-harness approve --task <name> --name "Full Name"` in their own terminal._
 <!-- /harness:approval -->
 
 ## 10. Build Record

@@ -17,12 +17,14 @@ with that file's bytes before returning the typed answer (a config changed while
 `swap_at_record=<path>`: the config.json file is overwritten with that file's bytes just before `record()`
 writes the `config-amended` event (to show the recorded config is the checked one, not re-read).
 
-Snapshots (built once per pytest session, memoised in the base temp folder): `plan` (approved, status Plan),
+Snapshots (built once per pytest session, memoised in the base temp folder): `pending` (unapproved, status Plan),
+`plan` (approved, status Plan),
 `build` (Build, baseline recorded, task test + stub committed, before the red gate) and `green` (red gate
 passed, implementation committed, issues RV-1..3 open).
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -47,6 +49,17 @@ sys.path.insert(0, scripts)
 import harness
 if os.environ.get("LHT_HUMAN") == "1":
     harness.require_human = lambda action: None
+_approval_swap = os.environ.get("LHT_APPROVAL_SWAP")
+if _approval_swap:
+    from pathlib import Path
+    _git_operation = "update-ref" if os.environ.get("LHT_APPROVAL_AFTER_CHECK") == "1" else "commit-tree"
+    _real_git = harness.git
+    def _swapping_approval_git(*args, **kw):
+        if _git_operation in args and any(arg.startswith("harness: plan-approved") for arg in args):
+            path = getattr(harness, os.environ["LHT_APPROVAL_TARGET"])
+            path.write_bytes(Path(_approval_swap).read_bytes())
+        return _real_git(*args, **kw)
+    harness.git = _swapping_approval_git
 _swap = os.environ.get("LHT_SWAP")
 if _swap:
     _input = builtins.input
@@ -123,6 +136,23 @@ class Lab(T.Toy):
         rc, out = self.drive(*args, **kw)
         assert rc == 0, f"`{' '.join(args)}` failed (exit {rc}):\n{out}"
         return out
+
+    @contextlib.contextmanager
+    def approval_prompt(self, name: str):
+        """Pause a human test driver after it has captured and begun displaying the approval inputs."""
+        assert T.under(self.repo, self.sandbox) and T.under(self.scripts, self.sandbox)
+        assert not T.under(self.repo, T.TASK_DIR)
+        env = self.env({"LHT_HUMAN": "1", "LHT_ARGV": str(self.argv_log)})
+        cmd = [sys.executable, "-u", "-c", DRIVER, str(self.scripts), "approve", "--name", name, "--task", SLUG]
+        with subprocess.Popen(cmd, cwd=self.repo, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, encoding="utf-8") as proc:
+            try:
+                first_line = proc.stdout.readline()
+                assert first_line.startswith("Plan hash "), first_line
+                yield proc, first_line
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
 
     def amend(self, name: str = "Pat Human", reason: str = "suite is flaky at full parallelism",
               answer: str = "AMEND", **kw) -> tuple:
@@ -243,7 +273,6 @@ def _build(root: Path, sandbox: Path) -> dict:
            "| <area> | <change> | <who/what is affected> | <how to undo> |", "| src/t.py | new | none | delete |",
            "- <src/path/or/glob>", "- src/**\n- tests/**", "1. <step> (AC-1)", "1. triple (AC-1)")
     lab.must("set-status", "Plan")
-    lab.must("approve", "--name", "Human Approver", human=True, stdin="APPROVE\n")
     snaps = {}
 
     def snap(name):
@@ -251,6 +280,8 @@ def _build(root: Path, sandbox: Path) -> dict:
         shutil.copytree(lab.root, dest, symlinks=True, ignore=shutil.ignore_patterns("machine", "argv.log"))
         snaps[name] = str(dest)
 
+    snap("pending")
+    lab.must("approve", "--name", "Human Approver", human=True, stdin="APPROVE\n")
     snap("plan")
     lab.must("set-status", "Build")
     T.write(lab.task / "tests" / "test_t.py", T.TASK_TEST)
@@ -295,8 +326,10 @@ def clone(snapshot, dest: Path, sandbox: Path) -> Lab:
     # snapshot's worktree. Point both at the copy, then let git check the links.
     admin = lab.repo / ".git" / "worktrees" / SLUG
     assert admin.is_dir(), f"no worktree admin folder {admin}"
-    (lab.task / ".git").write_text(f"gitdir: {admin.as_posix()}\n", encoding="utf-8")
-    (admin / "gitdir").write_text(f"{(lab.task / '.git').as_posix()}\n", encoding="utf-8")
+    git_link = lab.task / ".git"
+    git_link.unlink()  # Git creates the link as a hidden file on Windows, which cannot be truncated.
+    git_link.write_text(f"gitdir: {admin.as_posix()}\n", encoding="utf-8")
+    (admin / "gitdir").write_text(f"{git_link.as_posix()}\n", encoding="utf-8")
     lab.git("worktree", "repair", str(lab.task), cwd=lab.repo)
     listed = lab.git("worktree", "list", "--porcelain", cwd=lab.repo)
     assert Path(os.path.realpath(lab.task)).as_posix() in listed.replace("\\", "/") or \

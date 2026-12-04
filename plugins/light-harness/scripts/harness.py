@@ -469,7 +469,7 @@ def snap_of(state_sha: str) -> str:
 def record(msg: str, extra: dict | None = None, slug: str | None = None, *, before_publish=None) -> str:
     """Append a harness event to the task's audit trail. The commit's tree holds the contract,
     the config and any gate records; its parents are the previous event and a code snapshot.
-    Supplied blobs replace live reads. A pre-publication check may reject the event before the ref moves."""
+    Supplied blobs replace live reads. A pre-publication check may reject the event immediately before the ref moves."""
     ref = state_ref(slug)
     prev = ref_sha(ref)
     if not prev:
@@ -3452,7 +3452,7 @@ def task_levels(slugs) -> dict:
     return out
 
 
-def approval_state(text: str | None = None):
+def approval_state(text: str | None = None, *, check_config: bool = False):
     """Return (ok, message, log_index)."""
     row = latest("harness: plan-approved")
     # A Done task that was reopened starts again at its PASS verdict; an older approval is stale.
@@ -3465,6 +3465,14 @@ def approval_state(text: str | None = None):
     if not m or m.group(1) != current:
         return False, (f"plan changed after approval (approved {m.group(1) if m else '?'}, "
                        f"current {current}); re-approval required"), row[0]
+    if check_config:
+        if plan_hash(state_file(row[1], "contract.md")) != current:
+            return False, "the approval snapshot does not match its plan hash; re-approval required", row[0]
+        effective = effective_approved_row()
+        approved = state_file(effective[1], "config.json") or None
+        live = _approval_config_text()
+        if (approved is None) != (live is None) or not _same(_json_or_raw(approved or ""), _json_or_raw(live or "")):
+            return False, "config.json changed after the plan was approved; run `approve` in Plan", row[0]
     return True, row[2].removeprefix("harness: "), row[0]
 
 
@@ -5147,6 +5155,10 @@ def cmd_check(args):
 
 def cmd_set_status(args):
     target = args.status
+    if target == "Build":
+        with _approval_lock():
+            _enter_build(args.note or "")
+        return
     text = contract()
     cur = get_status(text)
     if target in ("Done", "Rework"):
@@ -5157,11 +5169,6 @@ def cmd_set_status(args):
         probs = check_init(text)
     elif target == "Plan":
         probs = check_plan(text)
-    elif target == "Build":
-        ok, msg, _ = approval_state(text)
-        probs = [] if ok else [msg]
-        if ok and cur == "Plan":
-            ensure_baseline()
     elif target == "Review":
         probs = [] if verify() else ["verification failed (see report above)"]
     else:
@@ -5184,16 +5191,76 @@ def cmd_set_status(args):
     print(f"✓ Status: {cur} → {target}")
 
 
+def _approval_lock(slug: str | None = None):
+    return _os_lock(state_dir() / "approvals" / f"{state_ref(slug).removeprefix(REF_TASKS)}.lock")
+
+
+def _enter_build(note: str):
+    text = contract()
+    cur = get_status(text)
+    if "Build" not in TRANSITIONS.get(cur, set()):
+        die(f"illegal transition {cur} → Build. Allowed: {sorted(TRANSITIONS.get(cur, set())) or 'verdict only'}")
+    ok, msg, _ = approval_state(text, check_config=True)
+    if ok and cur == "Plan":
+        ensure_baseline()
+        text = contract()
+        if get_status(text) != cur:
+            ok, msg = False, "status changed while preparing Build; run `set-status Build` again"
+        else:
+            ok, msg, _ = approval_state(text, check_config=True)
+    TEL.update(**{"from": cur}, problems=int(not ok))
+    if not ok:
+        TEL["reason"] = msg[:200]
+        die(f"gate not satisfied:\n  - {msg}")
+    write_status("Build", note)
+    print(f"✓ Status: {cur} → Build")
+
+
+def _approval_config_text() -> str | None:
+    try:
+        return CONFIG.read_bytes().decode(UTF8)
+    except FileNotFoundError:
+        return None
+
+
+def _with_approval_note(text: str, note: str, status_entry: str | None = None) -> str:
+    plan_end = block_span(text, "plan").end()
+    metadata = text[plan_end:]
+    updates = {"approval": note}
+    if status_entry is not None:
+        log = block("status-log", metadata).rstrip()
+        updates["status-log"] = f"{log}\n{status_entry}" if log else status_entry
+    for key, body in updates.items():
+        m = block_span(metadata, key)
+        if not m:
+            die(f"contract.md is missing the harness:{key} block")
+        metadata = metadata[:m.start(1)] + body + "\n" + metadata[m.end(1):]
+    return text[:plan_end] + metadata
+
+
 def cmd_approve(args):
     require_human("approve")
+    slug = task_slug()
+    ref = state_ref(slug)
+    previous = ref_sha(ref)
     text = contract()
     if get_status(text) != "Plan":
         die(f"status is {get_status(text)}; approval happens in Plan")
-    probs = check_plan(text)
+    config = _approval_config_text()
+    try:
+        cfg = json.loads(config) if config is not None else {}
+    except ValueError:
+        die(f"{LIVE}/config.json is not valid JSON")
+    if not isinstance(cfg, dict):
+        die(f"{LIVE}/config.json is not a JSON object")
+    captured_effective_cfg = {**DEFAULT_CONFIG, **cfg}
+    probs = check_plan(text, cfg=captured_effective_cfg)
     if probs:
         die("plan is incomplete:\n  - " + "\n  - ".join(probs))
     h = plan_hash(text)
-    print(f"Plan hash {h}\nLevel: {task_level(text)}\nScope: {', '.join(scope_globs(text))}\n"
+    config_label = (f"Config hash {hashlib.sha256(config.encode(UTF8)).hexdigest()[:16]} ({LIVE}/config.json)"
+                    if config is not None else "Config: defaults (no config.json)")
+    print(f"Plan hash {h}\n{config_label}\nLevel: {task_level(text)}\nScope: {', '.join(scope_globs(text))}\n"
           f"Steps: {len(list_items('steps', text))}  Risks: {len(table_rows('risks', text))}  "
           f"ACs: {', '.join(acs(text))}\n")
     mach = approved_machinery(text)
@@ -5204,10 +5271,38 @@ def cmd_approve(args):
                         + "\n" for g in mach))
     if input(f'Type APPROVE to approve this plan as "{args.name}": ').strip() != "APPROVE":
         die("not approved")
-    set_block("approval", f"**Approved by:** {args.name}  \n**When:** {now()}  \n**Plan hash:** `{h}`\n\n"
-                          f"_Editing §1–§8 after this point invalidates the approval._")
-    write_status("Plan", f"approved by {args.name}")
-    record(f"harness: plan-approved by {args.name} [plan:{h}]")
+
+    stale = "approval prompt is stale; reopen approval by running `approve` again in Plan"
+    plan = block("plan", text)
+    status_log = block("status-log", text[block_span(text, "plan").end():])
+
+    def confirm_current() -> str:
+        if task_slug() != slug or ref_sha(ref) != previous:
+            die(stale)
+        try:
+            current = CONTRACT.read_text(encoding=UTF8)
+            current_config = _approval_config_text()
+        except (OSError, UnicodeError):
+            die(stale)
+        plan_region = block_span(current, "plan")
+        if (get_status(current) != "Plan" or not plan_region or plan_region.group(1) != plan
+                or block("status-log", current[plan_region.end():]) != status_log or current_config != config):
+            die(stale)
+        return current
+
+    with _approval_lock(slug):
+        current = confirm_current()
+        when = now()
+        note = (f"**Approved by:** {args.name}  \n**When:** {when}  \n**Plan hash:** `{h}`\n\n"
+                "_Editing §1–§8 after this point invalidates the approval._")
+        approved = _with_approval_note(current, note, f"- {when}: Plan → Plan (approved by {args.name})")
+
+        def check_current():
+            if confirm_current() != current:
+                die(stale)
+
+        record(f"harness: plan-approved by {args.name} [plan:{h}]",
+               {"contract.md": approved, "config.json": config}, slug=slug, before_publish=check_current)
     TEL.update(wait_s=plan_wait())
     print(f"✓ Plan approved by {args.name}. Next: /task-implement")
 
@@ -5476,6 +5571,9 @@ def cmd_amend_config(args):
             die(f"{label} must not be empty")
         if re.search(r"[\r\n]|<!--|-->", v):
             die(f"{label} must be one line, without `<!--` or `-->`")
+    slug = task_slug()
+    ref = state_ref(slug)
+    previous = ref_sha(ref)
     text = contract()
     st = get_status(text)
     if st == "Plan":
@@ -5516,14 +5614,23 @@ def cmd_amend_config(args):
     when = now()
     meta = {"name": args.name, "reason": args.reason, "when": when, "changes": res["changes"],
             "raised_timeouts": res["raised"]}
-    note = block("approval").rstrip()
-    set_block("approval", note + f"\n\n**Config amended** by {args.name} at {when}: {summary} — {args.reason}")
-    try:
-        record(f"{AMEND_EVENT} by {args.name}: {summary} — {args.reason}",
-               {"config.json": raw, "config-amend.json": json.dumps(meta, indent=2) + "\n"})
-    except BaseException:
-        set_block("approval", note)  # no audit event, so no note in the contract either
-        raise
+    audited = state_file(eff[1], "contract.md")
+    plan_region = block_span(audited, "plan")
+    note = block("approval", audited[plan_region.end():] if plan_region else audited).rstrip()
+    note = f"{note}\n\n**Config amended** by {args.name} at {when}: {summary} — {args.reason}"
+
+    def check_current() -> str:
+        if task_slug() != slug or ref_sha(ref) != previous:
+            die("the task audit trail changed; run amend-config again")
+        current = contract()
+        if get_status(current) != st or block("plan", current) != block("plan", text):
+            die("the task stage or plan changed; run amend-config again")
+        return current
+
+    snapshot_text = _with_approval_note(check_current(), note)
+    record(f"{AMEND_EVENT} by {args.name}: {summary} — {args.reason}",
+           {"contract.md": snapshot_text, "config.json": raw, "config-amend.json": json.dumps(meta, indent=2) + "\n"},
+           slug=slug, before_publish=check_current)
     TEL.update(changes=len(res["changes"]), raised=len(res["raised"]))
     print("✓ Config amended. The plan approval and the red gate still hold; run `verify`.")
 
