@@ -88,6 +88,15 @@ def test_ac10_reviewer_contract_rules_still_apply(guard_env):
     assert guard_env("Edit", "src", "light-harness:reviewer") == ["block", "review-write", GL.REVIEWER_MSG]
 
 
+@pytest.mark.parametrize("cmd", [
+    'light-harness accept-follow-up RV-4 --name "A Person" --reason "defer"',
+    'python3 /plugin/scripts/harness.py accept-follow-up RV-4 --name "A Person" --reason "defer"',
+])
+def test_follow_up_acceptance_is_human_only(guard_env, cmd):
+    out = guard_env("Bash", "src", "reviewer", command=cmd)
+    assert out[:2] == ["block", "human-only"], out
+
+
 def test_ac10_sweeper_writes_only_outside_repo(guard_env):
     """AC-10 BR-13 (A8): `light-harness:sweeper` Write into the task folder (src/ and the contract) is blocked with
     review-write and the sweeper's message; its Write to a temp folder outside the repository passes."""

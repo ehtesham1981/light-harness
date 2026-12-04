@@ -19,12 +19,14 @@ Status: Draft
 <!-- /harness:goal -->
 
 ## 2. Business Rules
+<!-- harness:finding-scope-impact-v1 -->
 
-A rule is an Example rule unless tagged. Tag a rule that holds for **every input**, not just for a few examples: `[Invariant]` (a property of every input) or `[Preservation]` (outcomes unchanged from the base commit, apart from listed changes). A tagged rule states four things as indented sub-bullets, and §8.4 names its generated sweep. For example:
+A rule is an Example rule unless tagged. Tag open-ended rules as `[Invariant]` or `[Preservation]`. Write the supported inputs and the safe fallback as indented sub-bullets with the oracle, unacceptable failure and allowed changes. §2 defines approved behavior. §8.4 describes sweep evidence.
 
 ```
 - BR-2 [Preservation]: commands the guard already blocks or allows keep their outcome
-  - Input space: prefixes × command words × targets × separators, including ones the rule doesn't know
+  - Input space: the documented prefixes, command words, targets and separators
+  - Otherwise: refuse commands the guard cannot classify with confidence
   - Oracle: the guard at the base commit (light-harness baseline <path>)
   - Unacceptable failure: allowed now but blocked before; blocking more is acceptable only if listed
   - Allowed changes: EX-3, EX-4
@@ -143,9 +145,10 @@ _Not run._
 
 ### 11.2 Issues
 Severity: Critical | High | Medium | Low. Status: Open | Fixed | Resolved | Won't fix | Follow-up.
-Only the reviewer sets **Resolved**. **Won't fix** is allowed for Low only. Any Critical, High or Medium issue that isn't Resolved or Follow-up blocks a pass.
-Direction: every Critical, High or Medium issue states `Direction: wrong result` (a wrong result could get through, or a gate crashes) in its description. An issue that can only cause extra work (an extra run, an extra block) is `Direction: more work` and Low.
-Follow-up: from review round 3, an issue that is neither a regression nor a failure inside the input space of the sweep approved with the plan may be set to Follow-up, with that reason in its description. It doesn't block; the verdict lists it with a `gh issue create` command.
+Only the reviewer sets **Resolved** after checking the fix. Keep the original scope and impact when closing a blocking finding. **Won't fix** is allowed for nonblocking Low findings only.
+Describe the concrete input, expected behavior and observed consequence. Cite the approved rule, AC or plan. Add `; Scope: supported`, `fallback`, `outside` (fallback met), or `uncertain`, and `; Impact: contract violation`, `regression`, `unsafe`, or `benign`. Unsafe includes data loss and hangs. Supported-input failures, fallback violations, regressions, unsafe outcomes and uncertainty block until resolved.
+State `Direction: wrong result` or `Direction: more work`. Extra work alone is Low when approved behavior and safety hold.
+From round 3 the reviewer may propose a **Follow-up** for a Low, benign finding outside approved scope with `Direction: more work`. Cite the affected BR when the plan has open-ended rules. Before PASS, a human runs `accept-follow-up RV-n --name "Full Name" --reason "..."`. The audit trail binds that decision to the approval, round and finding. The verdict lists accepted findings with a `gh issue create` command.
 Class: the defect class, as `<short name>: <its dimensions>` (examples go in the description). Another instance of an earlier class reuses its short name. `-` for none.
 <!-- harness:issues -->
 | ID | Severity | Status | Area | Class | Description | Ref (AC/BR/Plan) |

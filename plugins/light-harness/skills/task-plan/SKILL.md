@@ -20,7 +20,7 @@ You are running **/light-harness:task-plan**.
 3. When it returns, read the contract yourself and run `light-harness check plan --task <name>`. If there are gaps, send the explorer back with the specific gaps. Don't fill them yourself.
 
 4. **Open questions.** If §6 has questions that need a human, ask them now: at most 3 questions per message, each phrased as what the user will experience, with a concrete example and a recommended default. Let the human confirm the defaults in one pass, replying with corrections only. Record each answer in §6; record a default the human leaves unchanged as `<question> — <answer> (default accepted)`. On a `small` task §6 holds at most 5 questions; the explorer decides the rest and lists them under `Assumptions:` in §7.1, which the human sees at approval. If an answer changes rules, examples or ACs, update §2–§4 (with the human's confirmation) and have the explorer revise the plan.
-   - When the human confirms that a BR is an `[Invariant]` or `[Preservation]` rule, write the tag and its four sub-bullets (`Input space:`, `Oracle:`, `Unacceptable failure:`, `Allowed changes:`) into §2 under that BR, and have the explorer add its `BR-n [sweep]` entry (with `generator:` and `oracle:`) to §8.4. `check plan` refuses the plan until both are there.
+   - When the human confirms that a BR is an `[Invariant]` or `[Preservation]` rule, write its supported `Input space:` and safe fallback under `Otherwise:` in §2, along with `Oracle:`, `Unacceptable failure:` and `Allowed changes:`. Have the explorer record sweep evidence in §8.4. Any change to the approved behavior goes through Plan and fresh human approval.
 
 5. Run `light-harness set-status Plan --task <name>`.
 

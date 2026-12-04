@@ -464,9 +464,10 @@ def snap_of(state_sha: str) -> str:
     return git("rev-parse", f"{state_sha}^2").strip()
 
 
-def record(msg: str, extra: dict | None = None, slug: str | None = None) -> str:
+def record(msg: str, extra: dict | None = None, slug: str | None = None, *, before_publish=None) -> str:
     """Append a harness event to the task's audit trail. The commit's tree holds the contract,
-    the config and any gate records; its parents are the previous event and a code snapshot."""
+    the config and any gate records; its parents are the previous event and a code snapshot.
+    Supplied blobs replace live reads. A pre-publication check may reject the event before the ref moves."""
     ref = state_ref(slug)
     prev = ref_sha(ref)
     if not prev:
@@ -479,10 +480,11 @@ def record(msg: str, extra: dict | None = None, slug: str | None = None) -> str:
                 meta, _, name = e.partition("\t")
                 name = name.rstrip("\r\n")  # entries written by 1.4.0 on Windows end in "\r"
                 entries[name] = meta.split()[2]
-    files = {"contract.md": CONTRACT.read_text(encoding=UTF8)}
-    if CONFIG.exists():
+    files = dict(extra or {})
+    if "contract.md" not in files:
+        files["contract.md"] = CONTRACT.read_text(encoding=UTF8)
+    if "config.json" not in files and CONFIG.exists():
         files["config.json"] = CONFIG.read_text(encoding=UTF8)
-    files.update(extra or {})
     for name, content in files.items():
         if content is None:
             entries.pop(name, None)
@@ -490,6 +492,8 @@ def record(msg: str, extra: dict | None = None, slug: str | None = None) -> str:
             entries[name] = git("hash-object", "-w", "--stdin", input=content).strip()
     tree = git("mktree", input="".join(f"100644 blob {b}\t{n}\n" for n, b in sorted(entries.items()))).strip()
     sha = git(*ident(), "commit-tree", tree, "-p", prev or prev_new, "-p", snapshot(), "-m", msg).strip()
+    if before_publish is not None:
+        before_publish()
     git("update-ref", "-m", msg, ref, sha, prev or "0" * 40)
     return sha
 
@@ -775,7 +779,7 @@ _BULLET = re.compile(r"^([ \t]*)(?:[-*+]|\d+[.)])\s+(.*)$")
 _EMPH = r"(?:\*\*|__|\*|_|`)?"
 _RULE_ID = re.compile(rf"{_EMPH}(BR-\d+){_EMPH}\s*(.*)$")
 _TAG = re.compile(rf"{_EMPH}([\[(])([^\])\n]*)[\])]{_EMPH}\s*")
-_FIELD = re.compile(r"(input space|oracle|unacceptable failure(?: direction)?|allowed changes?|fail[- ]?safe)\s*:\s*(.*)",
+_FIELD = re.compile(r"(input space|otherwise|oracle|unacceptable failure(?: direction)?|allowed changes?|fail[- ]?safe)\s*:\s*(.*)",
                     re.I)
 # The `critical` modifier on a tagged rule (#22): the kind and `critical`, comma-separated, either order.
 SPACE_KIND_WORDS = ("invariant", "preservation")
@@ -854,7 +858,12 @@ def _parse_rules(text: str | None):
             # a field's value may be just ids ("Allowed changes: EX-3, EX-4"), unlike filled()'s content
             if re.sub(r"<[^>]*>", "", f.group(2)).strip(" \t-|*:`_()[],→>"):
                 key = f.group(1).lower()
-                key = "fail-safe" if key.startswith("fail") else next(k for k in RULE_FIELDS if key.startswith(k.split()[0]))
+                if key.startswith("fail"):
+                    key = "fail-safe"
+                elif key != "otherwise":
+                    key = next(k for k in RULE_FIELDS if key.startswith(k.split()[0]))
+                if key in ("input space", "otherwise") and key in cur["fields"]:
+                    probs.append(f"{br}: define {f.group(1)} only once")
                 cur["fields"][key] = f.group(2).strip()
             continue
         if re.search(r"\bBR-\d+", line) and (_KIND_WORD.search(line.split(":", 1)[0]) or _KIND_WRAPPED.search(line)):
@@ -868,6 +877,18 @@ def rule_specs(text: str | None = None) -> dict:
     more-indented sub-bullets (`- Oracle: …`). No tag means Example; a tag that tries to name a kind but
     isn't one is kept as written, so the plan gate reports it."""
     return _parse_rules(text)[0]
+
+
+def scope_plan_problems(text: str) -> list[str]:
+    """New approvals define supported inputs and a safe fallback for each open-ended rule."""
+    problems = []
+    for br, spec in rule_specs(text).items():
+        if spec["kind"] not in SPACE_KINDS:
+            continue
+        for key, label in (("input space", "supported Input space"), ("otherwise", "Otherwise")):
+            if not filled(spec["fields"].get(key, "")):
+                problems.append(f"{br}: state {label}: under the rule (supported inputs and safe fallback)")
+    return problems
 
 
 def sweep_entries(text: str | None, br: str) -> list[str]:
@@ -2994,7 +3015,8 @@ def check_plan(text: str) -> list[str]:
         cmd_files_problem = None
     if cmd_files_problem:
         p.append(cmd_files_problem)
-    return p + sweep_plan_problems(text) + level_problems(text) + small_plan_problems(text) + failsafe_problems(text)
+    return (p + sweep_plan_problems(text) + level_problems(text) + small_plan_problems(text)
+            + failsafe_problems(text) + scope_plan_problems(text))
 
 
 # --- task levels, review rounds and the review tree (#22) ----------------------
@@ -3151,6 +3173,172 @@ def is_follow_up(status: str) -> bool:
 def follow_ups(rows: list[dict]) -> list[dict]:
     """The issues rows whose status is Follow-up."""
     return [r for r in rows if is_follow_up(r.get("status", ""))]
+
+
+_FINDING_FIELD = re.compile(r"(?:^|;\s*)(scope|impact)\s*:\s*([^;]*)", re.I)
+_FINDING_SCOPES = {"supported", "fallback", "outside", "uncertain"}
+_BLOCKING_IMPACTS = {"contract violation", "regression", "unsafe"}
+_FOLLOW_UP_EVENT = "harness: follow-up-accepted"
+_FOLLOW_UP_FILE = "follow-up-accepted.json"
+_FINDING_SCHEMA_MARKER = "<!-- harness:finding-scope-impact-v1 -->"
+
+
+def finding_schema_approved(text: str | None = None) -> bool:
+    return _FINDING_SCHEMA_MARKER in block("plan", text)
+
+
+def finding_fields(row: dict) -> dict:
+    """Read the structured scope and impact labels in a §11.2 description."""
+    fields = {}
+    for key, value in _FINDING_FIELD.findall(row.get("description", "")):
+        key = key.lower()
+        fields[key] = value.strip().lower() if key not in fields else ""
+    return fields
+
+
+def finding_blocks(fields: dict) -> bool:
+    return (fields.get("scope") in {"supported", "fallback", "uncertain"}
+            or fields.get("impact") in _BLOCKING_IMPACTS)
+
+
+def finding_problems(row: dict, fields: dict, rules: dict, approved_acs: set[str],
+                     *, require_evidence: bool) -> list[str]:
+    refs = re.split(r"\s*,\s*", row.get("ref", "").upper())
+    approved_refs = approved_acs | {br for br, spec in rules.items() if filled(spec["text"])}
+    follow_up = is_follow_up(row["status"])
+    problems = []
+    if require_evidence or fields or follow_up:
+        if not re.fullmatch(r"RV-\d+", row["id"], re.I):
+            problems.append("give the finding an RV-n ID")
+        if fields.get("scope") not in _FINDING_SCOPES:
+            problems.append("state Scope: supported, fallback, outside, or uncertain in the description")
+        if fields.get("impact") not in _BLOCKING_IMPACTS | {"benign"}:
+            problems.append("state Impact: contract violation, regression, unsafe, or benign in the description")
+        if not all(ref in approved_refs or ref == "PLAN" for ref in refs):
+            problems.append("reference the affected approved BR, AC or Plan")
+        evidence = _DIRECTION.sub("", _FINDING_FIELD.sub("", row.get("description", "")))
+        if not filled(evidence.strip(" ;")) or not re.search(r"\w", evidence):
+            problems.append("describe the concrete input, expected behavior and observed impact")
+        if issue_direction(row) is None:
+            problems.append("state Direction: wrong result or Direction: more work")
+    if follow_up:
+        if (fields.get("scope") != "outside" or fields.get("impact") != "benign"
+                or row["severity"].lower() != "low"):
+            problems.append("Follow-up requires a Low, benign finding outside the approved scope with its fallback met")
+        directions = [direction.lower() for cell in row.values() for direction in _DIRECTION.findall(cell)]
+        if directions != ["more work"]:
+            problems.append("Follow-up must state only Direction: more work")
+        if not all(ref in approved_refs for ref in refs):
+            problems.append("Follow-up must cite an approved BR or AC")
+        if any(spec["kind"] in SPACE_KINDS for spec in rules.values()) and not any(ref in rules for ref in refs):
+            problems.append("Follow-up must cite the affected BR when the approved plan has open-ended rules")
+        if any(ref in rules and rules[ref]["kind"] in SPACE_KINDS
+               and not all(filled(rules[ref]["fields"].get(key, "")) for key in ("input space", "otherwise"))
+               for ref in refs):
+            problems.append("Follow-up needs supported inputs and a fallback in the approved open-ended rule")
+    return problems
+
+
+def review_approval():
+    """The original approval event and contract. Config amendments do not replace it."""
+    row = latest("harness: plan-approved")
+    if row is None:
+        return "", ""
+    return row[1], state_file(row[1], "contract.md")
+
+
+def prior_blocking_findings(audit: list[tuple[int, str, str]]) -> set[str]:
+    snapshots = []
+    for _, sha, subject in audit:
+        if subject.startswith(("harness: task-start", "harness: verdict pass")):
+            break
+        if subject.startswith(("harness: verdict fail", "harness: review-requested")):
+            snapshots.append(sha)
+    blocked = set()
+    for sha in reversed(snapshots):
+        for row in issue_rows(state_file(sha, "contract.md")):
+            fields = finding_fields(row)
+            if fields.get("scope") in {"supported", "fallback"} or fields.get("impact") in _BLOCKING_IMPACTS:
+                if row["status"].lower() == "resolved":
+                    blocked.discard(row["id"].upper())
+                else:
+                    blocked.add(row["id"].upper())
+    return blocked
+
+
+def follow_up_key(approval_sha: str, round_: int, row: dict) -> dict:
+    return {"approval": approval_sha, "round": round_, "finding": row}
+
+
+def accepted_follow_ups(audit: list[tuple[int, str, str]]) -> dict:
+    accepted = {}
+    for _, sha, subject in audit:
+        if not subject.startswith(_FOLLOW_UP_EVENT + " "):
+            continue
+        data = _json_or_raw(state_file(sha, _FOLLOW_UP_FILE))
+        if isinstance(data, dict) and isinstance(data.get("key"), dict):
+            finding = data["key"].get("finding")
+            if (isinstance(finding, dict) and isinstance(finding.get("id"), str)
+                    and all(isinstance(data.get(k), str) and data[k].strip() for k in ("actor", "reason"))):
+                accepted.setdefault(finding["id"], data["key"])
+    return accepted
+
+
+def cmd_accept_follow_up(args):
+    require_human("accept-follow-up")
+    actor, reason = args.name.strip(), args.reason.strip()
+    for label, value in (("--name", actor), ("--reason", reason)):
+        if not value or re.search(r"[\r\n]", value):
+            die(f"{label} must be nonempty and on one line")
+
+    def candidate(text):
+        if get_status(text) != "Review":
+            die("accept-follow-up requires Review")
+        round_ = review_round(text)
+        if round_ < FOLLOW_UP_ROUND:
+            die(f"Follow-up is allowed from review round {FOLLOW_UP_ROUND} (this is round {round_})")
+        ok, msg, _ = approval_state(text)
+        if not ok:
+            die(msg)
+        approval_sha, approved = review_approval()
+        if not approved or plan_hash(approved) != plan_hash(text):
+            die("the approved plan snapshot does not match; return to Plan for fresh approval")
+        matches = [r for r in issue_rows(text) if r["id"].upper() == args.id.upper()]
+        if len(matches) != 1 or not is_follow_up(matches[0]["status"]):
+            die(f"{args.id}: expected one finding with status Follow-up")
+        row = matches[0]
+        problems = finding_problems(row, finding_fields(row), rule_specs(approved), set(acs(approved)),
+                                    require_evidence=True)
+        if row["id"].upper() in prior_blocking_findings(harness_log()):
+            problems.append("earlier blocking findings require verified resolution")
+        if problems:
+            die(f"{row['id']}: " + "; ".join(problems))
+        return follow_up_key(approval_sha, round_, row)
+
+    ref = state_ref()
+    tip = ref_sha(ref)
+    text = contract()
+    key = candidate(text)
+    row = key["finding"]
+    audit = harness_log()
+    if accepted_follow_ups(audit).get(row["id"]) == key:
+        print(f"✓ {row['id']} already accepted for review round {key['round']}.")
+        return
+    print(f"Review round {key['round']}, plan approval {key['approval']}")
+    for field, value in row.items():
+        print(f"{field.capitalize()}: {value}")
+    print(f"Acceptance reason: {reason}")
+    confirm("ACCEPT", f'Accept this follow-up as "{actor}"?')
+
+    def before_publish():
+        if ref_sha(ref) != tip or candidate(contract()) != key or ref_sha(ref) != tip:
+            die("review changed while confirming; run accept-follow-up again")
+
+    payload = {"key": key, "actor": actor, "reason": reason}
+    record(f"{_FOLLOW_UP_EVENT} {row['id']} by {actor}: {reason}",
+           {"contract.md": text, _FOLLOW_UP_FILE: json.dumps(payload, ensure_ascii=False) + "\n"},
+           before_publish=before_publish)
+    print(f"✓ Accepted follow-up {row['id']}.")
 
 
 def gh_issue_command(slug: str, round_: int, row: dict) -> str:
@@ -5310,39 +5498,61 @@ def cmd_verdict(args):
     text = contract()
     if get_status(text) != "Review":
         die(f"status is {get_status(text)}; verdicts are recorded in Review")
-    rows = table_rows("issues", text)
+    rows = issue_rows(text)
     round_ = review_round(text)
-    unresolved, blocking, illegal, fus = [], [], [], []
+    approval_sha, approved = review_approval()
+    rules, approved_acs = rule_specs(approved), set(acs(approved))
+    scope_approved = finding_schema_approved(approved)
+    audit = harness_log()
+    previously_blocking = prior_blocking_findings(audit)
+    accepted = accepted_follow_ups(audit) if follow_ups(rows) else {}
+    unresolved, blocking, protected, illegal, fus, pending = [], [], [], [], [], []
+    seen = set()
     for r in rows:
-        r += [""] * (6 - len(r))
-        iid, sev, st = r[0], r[1].lower(), r[2].lower()
+        iid, severity, status = r["id"], r["severity"], r["status"]
+        sev, st = severity.lower(), status.lower()
         fu = is_follow_up(st)
+        fields = finding_fields(r)
+        scope_blocking = finding_blocks(fields)
+        if iid.upper() in seen:
+            illegal.append(f"{iid}: duplicate finding ID")
+        seen.add(iid.upper())
         if sev not in ("critical", "high", "medium", "low"):
-            illegal.append(f"{iid}: unknown severity '{r[1]}'")
+            illegal.append(f"{iid}: unknown severity '{severity}'")
         if st not in ("open", "fixed", "resolved", "won't fix", "wont fix") and not fu:
-            illegal.append(f"{iid}: unknown status '{r[2]}'")
+            illegal.append(f"{iid}: unknown status '{status}'")
         if st.startswith("won") and sev != "low":
             illegal.append(f"{iid}: Won't fix is only allowed for Low severity")
         if fu and round_ < FOLLOW_UP_ROUND:
             illegal.append(f"{iid}: Follow-up is allowed from review round {FOLLOW_UP_ROUND} (this is round {round_})")
+        illegal.extend(f"{iid}: {p}" for p in finding_problems(r, fields, rules, approved_acs,
+                                                              require_evidence=scope_approved))
+        if iid.upper() in previously_blocking and not scope_blocking:
+            illegal.append(f"{iid}: retain the earlier blocking scope or impact when recording its resolution")
+        if scope_blocking and (fu or st.startswith("won")):
+            illegal.append(f"{iid}: blocking scope or impact must be resolved in Review")
         if sev in BLOCKING_SEVERITIES:  # #22: severity follows the failure direction
-            d = issue_direction(dict(enumerate(r)))
+            d = issue_direction(r)
             if d == "more work":
-                illegal.append(f"{iid}: a {r[1]} issue with Direction: more work must be Low")
+                illegal.append(f"{iid}: a {severity} issue with Direction: more work must be Low")
             elif d is None:
-                illegal.append(f"{iid}: a {r[1]} issue must state its failure direction (Direction: wrong result, "
+                illegal.append(f"{iid}: a {severity} issue must state its failure direction (Direction: wrong result, "
                                "or Direction: more work and Low)")
         if fu:
-            fus.append(iid)  # recorded for a follow-up issue; never blocks, never "unresolved"
+            if approval_sha and accepted.get(iid) == follow_up_key(approval_sha, round_, r):
+                fus.append(iid)
+            else:
+                pending.append(iid)
         elif st != "resolved" and not st.startswith("won"):
             unresolved.append(iid)
             if sev in BLOCKING_SEVERITIES:
-                blocking.append(f"{iid} ({r[1]}, {r[2]})")
-        elif st.startswith("won") and sev in BLOCKING_SEVERITIES:
-            blocking.append(f"{iid} ({r[1]}, {r[2]})")
-    TEL.update(issues=dict(collections.Counter(r[1].strip().lower() or "?" for r in rows)),
-               unresolved=len(unresolved), blocking=len(blocking),
-               same_class_reopened=same_class_reopened(issue_rounds(task_slug()) + [issue_rows(text)]))
+                blocking.append(f"{iid} ({severity}, {status})")
+            elif scope_blocking:
+                protected.append(iid)
+    illegal.extend(f"{iid}: earlier blocking finding is missing from §11.2" for iid in sorted(previously_blocking - seen))
+    TEL.update(issues=dict(collections.Counter(r["severity"].lower() or "?" for r in rows)),
+               unresolved=len(unresolved), blocking=len(blocking) + len(protected),
+               same_class_reopened=same_class_reopened(issue_rounds(task_slug()) + [rows]))
     if illegal:
         die("issues table invalid:\n  - " + "\n  - ".join(illegal))
 
@@ -5351,6 +5561,10 @@ def cmd_verdict(args):
         problems = []
         if blocking:
             problems.append("unresolved Critical/High/Medium issues: " + ", ".join(blocking))
+        if protected:
+            problems.append("unresolved findings with blocking scope or impact: " + ", ".join(protected))
+        if pending:
+            problems.append("follow-ups need human acceptance for this approval, round and finding: " + ", ".join(pending))
         checked = set(re.findall(r"-\s*\[[xX]\]\s*(AC-\d+)", block("ac-check", text)))
         unchecked = [a for a in acs(text) if a not in checked]
         if unchecked:
@@ -5383,6 +5597,10 @@ def cmd_verdict(args):
         # in the audit trail (so a cache file written by other means runs fresh); `--fresh` always runs
         if not verify(fresh=args.fresh, require_anchor=True):
             die("PASS refused: verification fails on the current tree")
+        current = contract()
+        if (get_status(current) != "Review" or review_round(current) != round_ or issue_rows(current) != rows
+                or plan_hash(current) != plan_hash(text) or (fus and review_approval()[0] != approval_sha)):
+            die("PASS refused: the reviewed findings or approval changed; run verdict again")
         # Everything passing now is the baseline for the next task built on this one
         extra = {"baseline.json": baseline_json(f"verdict pass ({task_slug()})")[0]}
     elif not unresolved:
@@ -5405,7 +5623,7 @@ def cmd_verdict(args):
     if fus and args.result == "pass":
         slug = task_slug()
         items = []
-        for fr in follow_ups(issue_rows(text)):
+        for fr in follow_ups(rows):
             items.append(f"- {fr['id']} ({fr.get('severity', '')}, {issue_direction(fr) or '-'}, {fr.get('area', '')}): "
                          f"{fr.get('description', '')}\n```sh\n{gh_issue_command(slug, round_, fr)}\n```")
         follow = ("**Follow-ups** (not blocking; create each with the command below)\n" + "\n".join(items))
@@ -5503,8 +5721,8 @@ def cmd_telemetry(args):
 
 # Commands whose outcome is a telemetry event: gates, stage moves and task lifecycle
 TRACKED = {"check", "set-status", "approve", "unlock-tests", "amend-config", "redgate", "verify", "verdict",
-           "start-task", "finish-task", "telemetry", "probe"}
-HUMAN_ONLY = {"approve", "unlock-tests", "amend-config", "telemetry"}
+           "start-task", "finish-task", "telemetry", "probe", "accept-follow-up"}
+HUMAN_ONLY = {"approve", "unlock-tests", "amend-config", "telemetry", "accept-follow-up"}
 
 
 def run_tracked(args):
@@ -5567,6 +5785,10 @@ def main():
     s.add_argument("--fresh", action="store_true",
                    help="run the suite and the probes even if the stored verify pass can be reused")
     s.set_defaults(f=cmd_verdict)
+    s = sub.add_parser("accept-follow-up", help="HUMAN ONLY: accept a benign out-of-scope review finding")
+    s.add_argument("id", metavar="RV-n")
+    s.add_argument("--name", required=True); s.add_argument("--reason", required=True)
+    s.set_defaults(f=cmd_accept_follow_up)
     s = sub.add_parser("start-task", help="start a task in its own worktree and branch (run in the main checkout)")
     s.add_argument("name"); s.add_argument("--from", dest="from_ref", metavar="REF",
                                            help="build on a finished task (its name or done/<name>), a branch or a commit")

@@ -8,6 +8,7 @@ of tests/verdict_lab.py through `verdict fail` -> Rework -> Build -> Review cycl
 """
 from __future__ import annotations
 
+import json
 import re
 import shlex
 import sys
@@ -26,6 +27,9 @@ import verdict_lab as VL  # noqa: E402
 
 SEP = VL.SEP
 DESC = "the \"net\" total uses `round()` on $amount and isn't rounded half up; Direction: wrong result"
+BENIGN = ("For input 2.5, the approved AC covers integer 2 only. The separate request for fractional input "
+          "is refused safely; Scope: outside; Impact: benign; Direction: more work")
+ACCEPT = ("accept-follow-up", "RV-4", "--name", "Human Reviewer", "--reason", "Track fractional inputs separately")
 
 
 # --- unit: review_round (BR-8) -----------------------------------------------------------------------------
@@ -108,6 +112,43 @@ def test_ac8_template_issue_legend():
     assert re.search(r"Frozen generator BR-[n\d<][^\n]*; seed", summary), summary
 
 
+def test_open_ended_rule_requires_supported_inputs_and_safe_fallback():
+    def problems(rule):
+        text = (f"<!-- harness:plan -->\n<!-- harness:rules -->\n{rule}\n"
+                "<!-- /harness:rules -->\n<!-- /harness:plan -->\n")
+        return [p for p in H.check_plan(text) if p.startswith("BR-2: state")]
+
+    rule = "- BR-2 [Preservation]: preserve totals for integer inputs\n  - Input space: integers"
+    assert "Otherwise" in problems(rule)[0]
+    assert not problems(rule + "\n  - Otherwise: refuse fractional input before calculating")
+    assert "supported Input space" in problems(rule.replace("integers", "<supported inputs>"))[0]
+    assert not problems("- BR-2: Input 2 totals 6")
+
+
+def test_open_ended_follow_up_requires_the_approved_rule_and_consistent_evidence():
+    candidate = row(sev="Low", desc=BENIGN, ref="AC-1")
+    spec = {"kind": "Preservation", "text": "Preserve integer totals", "fields": {"input space": "integers"}}
+
+    def problems():
+        return H.finding_problems(candidate, H.finding_fields(candidate), {"BR-2": spec}, {"AC-1"},
+                                  require_evidence=True)
+
+    assert any("cite the affected BR" in p for p in problems())
+    candidate["ref"] = "BR-2"
+    assert any("needs supported inputs and a fallback" in p for p in problems())
+    spec["fields"]["otherwise"] = "Refuse fractional inputs"
+    assert problems() == []
+    candidate["description"] = BENIGN.replace("Direction: more work", "Direction: wrong result")
+    assert "Follow-up must state only Direction: more work" in problems()
+
+
+def test_new_example_only_approval_requires_finding_scope_and_impact():
+    template = (HERE.parent / "plugins" / "light-harness" / "template" / "contract.md").read_text(encoding="utf-8")
+    assert H.finding_schema_approved(template)
+    legacy = template.replace(H._FINDING_SCHEMA_MARKER, "")
+    assert not H.finding_schema_approved(legacy)
+
+
 # --- lab ---------------------------------------------------------------------------------------------------
 @pytest.fixture(scope="module")
 def template(tmp_path_factory) -> VL.Lab:
@@ -143,6 +184,8 @@ def fail_cycle(lab: VL.Lab) -> None:
 
 
 def add_row(lab: VL.Lab, r: str) -> None:
+    if "Scope:" not in r:
+        r = r.replace(" | AC-", "; Scope: supported; Impact: contract violation | AC-", 1)
     VL.edit(lab.contract, SEP + "\n", SEP + "\n" + r + "\n")
 
 
@@ -208,13 +251,28 @@ def test_ac8_ex10_follow_up_refused_before_round_3(template, tmp_path, rounds):
 
 
 def test_ac8_ex8_follow_up_passes_from_round_3(round3, tmp_path):
-    """AC-8 EX-8 BR-9: in round 3, a Medium `Follow-up` with `Direction: wrong result` and no other open blocking
-    issue passes: Done; the Issues line lists it under follow-ups and doesn't count it unresolved; the block
-    ends with `Review round: 3`, then `**Follow-ups**` with the row and a ```sh fenced `gh issue create` command
-    that round-trips through shlex; stdout prints the same section."""
+    """Only a human-accepted benign candidate passes, and the audit binds the exact finding."""
     lab = round3.clone(tmp_path / "lab")
     lab.resolve_review()
-    add_row(lab, f"| RV-4 | Medium | Follow-up | src | rounding: half up | {DESC} | AC-1 |")
+    add_row(lab, f"| RV-4 | Low | Follow-up | src | rounding: fractions | {BENIGN} | AC-1 |")
+    tip = lab.ref_sha()
+    pending = lab.verdict("pass")
+    assert pending["rc"] != 0 and "follow-ups need human acceptance" in pending["out"]
+    rc, out = lab.h("verdict", "fail")
+    assert rc != 0 and "FAIL needs at least one unresolved issue" in out
+    rc, out = lab.h(*ACCEPT)
+    assert rc == 3 and "interactive terminal" in out and lab.ref_sha() == tip
+    rc, out = human_accept(lab)
+    assert rc == 0, out
+    assert sum("harness: follow-up-accepted RV-4 by Human Reviewer" in s for s in lab.trail_subjects()) == 1
+    approval = lab.git("log", "--first-parent", "--format=%H", "-1", "--grep=^harness: plan-approved", VL.REF).strip()
+    event = json.loads(lab.trail_file("follow-up-accepted.json"))
+    assert event["key"] == {"approval": approval, "round": 3, "finding": H.issue_rows(lab.text())[0]}
+    assert event["actor"] == ACCEPT[3] and event["reason"] == ACCEPT[5]
+    VL.edit(lab.contract, "For input 2.5", "For input 2.75")
+    r = lab.verdict("pass")
+    assert r["rc"] != 0 and "follow-ups need human acceptance" in r["out"]
+    VL.edit(lab.contract, "For input 2.75", "For input 2.5")
     r = lab.verdict("pass")
     assert r["rc"] == 0, r["out"]
     assert lab.stage() == "Done"
@@ -227,30 +285,88 @@ def test_ac8_ex8_follow_up_passes_from_round_3(round3, tmp_path):
     head = lines.index("**Follow-ups** (not blocking; create each with the command below)")
     assert head > 3 and lines[head - 1] == "", block
     item = next(l for l in lines[head:] if l.startswith("- RV-4 "))
-    assert item.startswith("- RV-4 (Medium, wrong result, src): " + DESC[:40]), item
+    assert item.startswith("- RV-4 (Low, more work, src): " + BENIGN[:40]), item
     fence = lines.index("```sh", head)
     cmd = lines[fence + 1]
     assert lines[fence + 2] == "```", block
     argv = shlex.split(cmd)
-    assert argv[:5] == ["gh", "issue", "create", "--title", f"[{VL.SLUG}] RV-4: src: {DESC[:60]}"], argv
-    assert argv[5] == "--body" and argv[6].startswith(DESC) and "review round 3." in argv[6], argv
+    assert argv[:5] == ["gh", "issue", "create", "--title", f"[{VL.SLUG}] RV-4: src: {BENIGN[:60]}"], argv
+    assert argv[5] == "--body" and argv[6].startswith(BENIGN) and "review round 3." in argv[6], argv
     out = r["out"]
     assert "**Follow-ups**" in out and item in out.replace("\r", "") and cmd in out, out
 
 
-def test_ac8_follow_up_never_blocks_fail_rule(round3, tmp_path):
-    """AC-8 BR-9: in round 3 a High `Follow-up` (Direction: wrong result) beside resolved issues doesn't block a
-    pass, and on its own it isn't an unresolved issue for `verdict fail` (FAIL needs one)."""
+def human_accept(lab, setup=""):
+    lab._confined()
+    code = VL.HUMAN_CODE.replace('builtins.input = lambda prompt="": "APPROVE"',
+                                 setup + '\nbuiltins.input = lambda prompt="": "ACCEPT"')
+    return lab.run([sys.executable, "-c", code, str(lab.scripts), *ACCEPT, "--task", VL.SLUG], lab.repo)
+
+
+def test_unchanged_follow_up_needs_acceptance_again_in_next_round(round3, tmp_path):
+    lab = round3.clone(tmp_path / "lab")
+    add_row(lab, f"| RV-4 | Low | Follow-up | src | rounding: fractions | {BENIGN} | AC-1 |")
+    rc, out = human_accept(lab)
+    assert rc == 0, out
+    fail_cycle(lab)
+    lab.resolve_review()
+    r = lab.verdict("pass")
+    assert r["rc"] != 0 and "follow-ups need human acceptance" in r["out"]
+
+
+def test_late_unsafe_finding_cannot_be_accepted(round3, tmp_path):
     lab = round3.clone(tmp_path / "lab")
     lab.resolve_review()
-    add_row(lab, "| RV-5 | High | Follow-up | gate | gate: crash | a crash outside the sweep; Direction: wrong result | BR-9 |")
-    before = lab.text()
-    rc, out = lab.h("verdict", "fail")
-    assert rc != 0 and "FAIL needs at least one unresolved issue" in out, out
-    assert lab.text() == before
+    add_row(lab, "| RV-4 | High | Follow-up | gate | gate: crash | expected refusal but the gate crashes "
+                 "on fractional input; Scope: outside; Impact: unsafe; Direction: wrong result | AC-1 |")
+    tip = lab.ref_sha()
+    rc, out = human_accept(lab)
+    assert rc != 0 and "Follow-up requires a Low, benign finding" in out and lab.ref_sha() == tip
+    refused(lab, "pass", "blocking scope or impact must be resolved")
+    VL.edit(lab.contract, "| High | Follow-up |", "| Low | Open |")
     r = lab.verdict("pass")
-    assert r["rc"] == 0 and lab.stage() == "Done", r["out"]
-    assert block_lines(lab)[1] == "Issues: 4 logged, 0 unresolved; follow-ups: RV-5"
+    assert r["rc"] != 0 and "unresolved findings with blocking scope or impact: RV-4" in r["out"]
+    rc, out = lab.h("verdict", "fail")
+    assert rc == 0 and lab.stage() == "Rework", out
+    lab.ok("set-status", "Build")
+    lab.ok("set-status", "Review")
+    VL.edit(lab.contract, "| Low | Open |", "| Low | Follow-up |", "Impact: unsafe", "Impact: benign",
+            "Direction: wrong result", "Direction: more work")
+    refused(lab, "pass", "retain the earlier blocking scope or impact")
+
+
+@pytest.mark.parametrize("scope,impact", [("supported", "regression"), ("fallback", "contract violation")])
+def test_approved_behavior_blocks_even_when_labeled_low(round3, tmp_path, scope, impact):
+    lab = round3.clone(tmp_path / "lab")
+    lab.resolve_review()
+    add_row(lab, f"| RV-4 | Low | Open | gate | retries: repeated | input 2 is rejected despite approval; "
+                 f"Scope: {scope}; Impact: {impact}; Direction: more work | AC-1 |")
+    r = lab.verdict("pass")
+    assert r["rc"] != 0 and "unresolved findings with blocking scope or impact: RV-4" in r["out"]
+
+
+@pytest.mark.parametrize("race", ["finding", "audit"])
+def test_acceptance_rechecks_findings_and_audit_tip_before_publication(round3, tmp_path, race):
+    lab = round3.clone(tmp_path / "lab")
+    add_row(lab, f"| RV-4 | Low | Follow-up | src | rounding: fractions | {BENIGN} | AC-1 |")
+    setup = f"""
+original_snapshot = harness.snapshot
+
+def racing_snapshot():
+    harness.snapshot = original_snapshot
+    if {race!r} == "finding":
+        path = harness.CONTRACT
+        path.write_text(path.read_text(encoding="utf-8").replace("For input 2.5", "For input 2.75"),
+                        encoding="utf-8")
+    else:
+        harness.record("harness: parallel event")
+    return original_snapshot()
+
+harness.snapshot = racing_snapshot
+"""
+    rc, out = human_accept(lab, setup)
+    assert rc != 0 and "review changed while confirming" in out, out
+    assert not any(s.startswith("harness: follow-up-accepted") for s in lab.trail_subjects())
 
 
 @pytest.mark.parametrize("sev", ["Medium", "High", "Critical"])

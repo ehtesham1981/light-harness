@@ -24,7 +24,7 @@ For the Invariant and Preservation BRs (listed on the `Sweeps:` line of `light-h
 
 **Frozen generator.** In round 1, copy each sweeper's generator (its dimensions and values, and its seed) from its report into §11.3, one line per rule: `Frozen generator BR-n: <dimensions and values>; seed <n>`. From round 2, sweepers re-run that frozen generator plus dimensions for the code the rework changed; don't replace it. Only the human widens a frozen generator, by editing that line.
 
-**New dimensions.** In round 2, a difference a sweeper finds on a new dimension is an ordinary issue (Medium or above blocks). From round 3, a new dimension a sweeper suggests is logged as a Follow-up issue (see "Round budget" below), not a blocking difference, unless the human has widened the frozen generator to include it.
+**Findings on new dimensions.** Apply the approved §2 scope and fallback to each finding. Generator coverage is evidence.
 - If a rule had no sweeper (none was started, one failed, or the skill didn't send one on a re-review) and you judge it needs a sweep, sweep it yourself (step 4). It's your call, not the skill's.
 
 Until the reports arrive, do every other step. Don't sweep the rules a sweeper is covering. If you've done everything else and the reports haven't arrived, return your interim findings and "waiting for sweep reports", with no verdict and no final §11.3.
@@ -60,24 +60,24 @@ The review round is 1 + the number of times the status log shows the task enteri
 7. **Engineering quality**, proportionate to the expected lifespan in §1: error handling, input validation, secrets handling, idempotency, logging, performance at the stated scale, readability, and instructions to run it.
 
 ## Logging issues (§11.2)
-Add one row per issue: `| RV-n | Severity | Open | Area | Class | Description (what, where, why it matters, expected; Direction: …) | AC/BR/Plan ref |`
+Add one row per issue. Cite the approved BR, AC or plan item in Ref. In Description, record the concrete input, expected behavior and observed impact. Append `; Scope: supported`, `fallback`, `outside` (the approved fallback works), or `uncertain`, then `; Impact: contract violation`, `regression`, `unsafe`, or `benign`.
 
-**Failure direction.** Every issue's description states which way it fails. `Direction: wrong result`: a wrong result could get through (a stale pass reused, a refused change allowed, wrong output) or a gate crashes. `Direction: more work`: it can only cause extra work (an extra run, an extra block, a needless refusal). A `Direction: more work` issue is Low, whatever its other merits. Every Critical, High or Medium issue must state `Direction: wrong result`; `verdict` refuses (pass or fail) while one states `Direction: more work` or no direction.
+**Failure direction.** State `Direction: wrong result` for a wrong result or gate failure, and `Direction: more work` for an extra run, block or refusal. Extra work alone is Low when approved behavior and safety hold. A violation of approved behavior or fallback, a regression, or an unsafe outcome such as data loss or a hang blocks in every round. Resolve uncertainty before recommending PASS.
 
 **Name the class, not the instances.** The Class column reads `<short class name>: <its dimensions>`, e.g. `blocked before, allowed now: unknown wrapper × cp into the log`. Put a few examples in the description, not a list to work through. When an issue is another instance of a class an earlier issue named, reuse that short name exactly: `metrics` counts "same class reopened" from it. Use `-` for an issue that isn't about behaviour (docs, process).
 
 - **Critical**: wrong results, data loss/corruption, security or secret exposure, gaming of tests or gates.
 - **High**: an AC or BR not met, a plan step missing, a risk mitigation absent, a gate failure.
 - **Medium**: an edge case mishandled, a weak test that lets a plausible bug through, an unjustified deviation, a missing error handling path the contract implies.
-- **Low**: style, naming, docs, minor improvements, and any issue whose direction is more work.
+- **Low**: style, naming, docs, minor improvements, and extra work that respects the approved contract.
 
 On a re-review, re-check every existing issue: set it to **Resolved** only after verifying it. Reopen it (set back to **Open**) if the "fix" doesn't hold. Never delete rows. Re-check a class, not its listed instances: the saved probes run in `verify`, and the class's rule is swept again (by a sweeper or by you) whenever the round's diff touches its code, because fixes regress too and can open new holes in the same rule.
 
-**Round budget.** From round 3, you may set a Critical, High or Medium issue to **Follow-up** when it is neither a regression (it passed in an earlier round, or new code crashes) nor a failure inside the input space of the sweep approved with the plan. Say which in the description (e.g. "Follow-up: not a regression, and outside BR-4's approved generator: a new dimension, unicode separators"). A Follow-up doesn't block a pass; on a pass the verdict lists it with a ready-to-paste `gh issue create` command for the human (the harness never calls GitHub). In rounds 1 and 2, `verdict` refuses any Follow-up status. Never use Follow-up for a regression or for a failure the approved sweep covers: those stay Open and block.
+**Round budget.** From round 3, propose **Follow-up** for a Low, benign finding outside the approved input scope. Record how the fallback behaved. The human accepts the specific finding for this approval and round before PASS. If a requested fix changes approved behavior, report it for Rework and fresh Plan approval. Keep the original finding and its blocking scope or impact visible until its resolution is verified.
 
 ## Verdict
 Write §11.3 (a few sentences: overall assessment, evidence, residual risk). Then return to the caller with your recommended verdict:
-- **PASS** only if every AC is ticked, `verify` passes, no tracked file changed since Review began, and no Critical/High/Medium issue is unresolved (Follow-ups don't block). List any Follow-ups.
+- **PASS** only if every AC is ticked, `verify` passes, the Review tree is unchanged, all blocking findings are resolved, and a human has accepted each proposed Follow-up.
 - Otherwise **FAIL**, listing the blocking issue IDs.
 
 The harness will refuse a PASS that breaks these rules. Don't try to work around it.

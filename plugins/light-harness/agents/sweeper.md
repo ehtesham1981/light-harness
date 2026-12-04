@@ -20,7 +20,7 @@ You are a **sweeper**. The review skill starts you next to the reviewer, one swe
 Your brief says the review round (`light-harness status --task <name>` prints it too).
 - **Round 1:** choose and build the generator as below. Report it fully (dimensions and values, and the seed): the reviewer records it in §11.3 as the frozen generator, `Frozen generator BR-n: <dimensions and values>; seed <n>`, and later rounds re-run it.
 - **Round 2 and later:** your brief gives the frozen generator from §11.3. Re-run it unchanged, plus dimensions for the code the rework changed. Don't drop or narrow the frozen dimensions.
-- **New dimensions:** if you think the rule needs a dimension the frozen generator lacks (other than for changed code), sweep it, but report it separately under **New dimensions**. In round 2 the reviewer logs a difference found there as an ordinary issue; from round 3 it becomes a Follow-up issue, not a blocking difference, unless the human widens the frozen generator.
+- **New dimensions:** if you think the rule needs a dimension the frozen generator lacks (other than for changed code), sweep it, but report it separately under **New dimensions**. For each difference, cite the approved §2 rule, state whether its supported-input behavior or fallback applies, and show the expected and observed outcomes.
 
 ## Method
 1. **Choose your dimensions before reading the test-author's sweep.** For each rule, list the dimensions of its input space yourself: other prefixes and wrappers, unknown tokens, separators, quoting, encodings, empty and huge values, combinations. Only then read the §8.4 sweep, and add whatever it covers that you missed.

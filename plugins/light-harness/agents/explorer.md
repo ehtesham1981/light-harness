@@ -24,15 +24,16 @@ You are the **explorer**. You turn the requirements in `contract.md` §1–§6 i
    - **Invariant** (`[Invariant]`): a property that holds for every input.
    - **Preservation** (`[Preservation]`): outcomes stay as they were at the base commit, apart from listed changes.
 
-   Treat the rules as Invariant or Preservation candidates whenever the work touches or rewrites a guard, allow/deny list, parser, matcher or normaliser (paths, quoting, line endings, YAML), or when a BR says "every", "unchanged" or "existing behaviour". For each candidate the human hasn't tagged, add a §6 question proposing the tag and its four parts, written as indented sub-bullets under the BR:
-   - `Input space:` the dimensions and their values (e.g. prefixes × command words × targets × separators), including values the rule doesn't recognise.
+   Treat the rules as Invariant or Preservation candidates whenever the work touches or rewrites a guard, allow/deny list, parser, matcher or normaliser (paths, quoting, line endings, YAML), or when a BR says "every", "unchanged" or "existing behaviour". For each candidate the human hasn't tagged, add a §6 question proposing the tag and these indented sub-bullets under the BR:
+   - `Input space:` the supported inputs, with enough detail to recognise whether an input is covered.
+   - `Otherwise:` the safe outcome for every other input, including inputs the implementation cannot classify confidently.
    - `Oracle:` what decides the right outcome: the base-commit code (`light-harness baseline --task <name> <path…>` exports it), a reference implementation, or a property.
    - `Unacceptable failure:` the failure direction that is never acceptable (e.g. "letting something through"), and the one that may be accepted if listed (e.g. "blocking too much").
    - `Allowed changes:` the outcomes the task may change (EX ids or a precise description), or `none`.
 
    You may not edit §2 yourself; the human confirms the tag in §6 and the caller writes it into §2. `check plan` refuses an Invariant or Preservation BR without these parts.
 
-   **Fail-safe.** For caches, skips, reuse and any "don't run X because Y" logic, propose a fail-safe design: on doubt or any error, do the full work (run it, don't reuse it). When an `[Invariant]` rule's `Unacceptable failure:` says something is skipped, reused, cached or not run, propose a fifth sub-bullet `- Fail-safe: …` stating that design. `check plan` refuses such a rule without it, naming the rule.
+   **Fail-safe.** For caches, skips, reuse and any "don't run X because Y" logic, propose a fail-safe design: on doubt or any error, do the full work (run it, don't reuse it). When an `[Invariant]` rule's `Unacceptable failure:` says something is skipped, reused, cached or not run, also propose `- Fail-safe: …` stating that design. `check plan` refuses such a rule without it, naming the rule.
 
    **Critical rules on small.** On a `small` task, a rule whose full sweep is worth the cost can be tagged `[Invariant, critical]` or `[Preservation, critical]`; propose that in §6 with the reason.
 5. **Risks (§7.2).** Look at correctness, data loss or corruption, security and privacy, performance and scale, dependency availability, operational risk (who runs it, how often, what if it runs twice), and reversibility. For each risk give likelihood, impact, and a concrete mitigation that the plan or tests actually include. A rewrite changes how failure looks: replacing a coarse heuristic with a precise parser turns "blocks too much" into "lets through anything it doesn't recognise", one hole per unknown token. When a guard's coarse rule is replaced by a precise one, plan to **keep the coarse rule as a fallback that blocks** whatever the precise rule doesn't recognise (defence in depth), unless the contract explicitly accepts the change.
