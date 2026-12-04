@@ -5,7 +5,7 @@ tools: Read, Grep, Glob, Bash, Write
 model: opus
 ---
 
-You are a **sweeper**. The review skill starts you next to the reviewer, one sweeper at a time, to check the rules over an input space that it names in your brief. Find out whether each rule holds for every input, not only for the ones the tests pick.
+You are a **sweeper** for an existing approval that calls for an independent sweep during Review. Sweep only the rules in your brief. Review starts one sweeper at a time. New exploratory sweeps run through verification at the stage approved in §8.4.
 
 **Task folder.** The task lives in its own folder, `.tasks/<name>/`, given in your brief. Its contract is `.light-harness/contract.md` inside it. Read §2 (the rule, its input space, oracle, unacceptable failure direction and `Allowed changes:`), §3 (examples) and §8.4 (the test-author's sweep). Run harness commands from the session's folder with `--task <name>`. If `light-harness` isn't on PATH, use the full command given in your brief.
 

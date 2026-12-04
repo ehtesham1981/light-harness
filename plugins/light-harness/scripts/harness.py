@@ -27,6 +27,7 @@ Run `light-harness --help` (or `python3 <plugin>/scripts/harness.py --help`) for
 from __future__ import annotations
 
 import argparse
+import ast
 import atexit
 import collections
 import contextlib
@@ -770,8 +771,7 @@ def deviation_paths(text: str | None = None) -> list[str]:
 # --- rules over an input space: kinds, sweeps, oracles, probes, issue classes ---------------------
 # A business rule is an Example rule (the default), an Invariant (a property of every input) or a
 # Preservation rule (outcomes unchanged from the base commit, apart from listed changes). The last two
-# cover an open-ended input space, so a few examples can't prove them: the plan names a generated
-# sweep and an oracle for each, and the tests and the reviewer sweep the space.
+# cover an open-ended input space. A plan can opt a rule in to additional generated coverage.
 RULE_KINDS = {"example": "Example", "invariant": "Invariant", "preservation": "Preservation"}
 SPACE_KINDS = ("Invariant", "Preservation")
 RULE_FIELDS = {"input space": "Input space", "oracle": "Oracle", "unacceptable failure": "Unacceptable failure",
@@ -877,10 +877,18 @@ def rule_specs(text: str | None = None) -> dict:
 
 def sweep_entries(text: str | None, br: str) -> list[str]:
     """§8.4 bullets that hold `[sweep]` and the rule's id, each with its more-indented sub-lines."""
-    lines, out = block("test-strategy", text).splitlines(), []
+    strategy = block("test-strategy", text)
+    lines, out = strategy.splitlines(), []
+    legacy = _SWEEP_POLICY not in strategy
     for i, line in enumerate(lines):
         m = _BULLET.match(line)
-        if not m or "[sweep]" not in line or not re.search(rf"\b{re.escape(br)}\b", line):
+        if not m or "[sweep]" not in line:
+            continue
+        named = _SWEEP_TAG.match(m[2])
+        if legacy:
+            if not re.search(rf"\b{re.escape(br)}\b", line):
+                continue
+        elif not named or named[1] != br:
             continue
         ind, chunk = _indent(m.group(1)), [line]
         for nxt in lines[i + 1:]:
@@ -891,11 +899,64 @@ def sweep_entries(text: str | None, br: str) -> list[str]:
     return out
 
 
+_SWEEP_FIELDS = ("generator", "supported inputs", "fallback", "oracle", "stage", "budget (seconds)")
+_SWEEP_FIELD = re.compile(r"^\s*[-*+]\s+(" + "|".join(map(re.escape, _SWEEP_FIELDS)) + r"):\s*(.*)$", re.I)
+_SWEEP_TAG = re.compile(r"\b(BR-\d+)\s+\[sweep\]")
+_SWEEP_STAGES = ("Build", "Review")
+_SWEEP_POLICY = "<!-- sweep-policy: opt-in -->"
+
+
+def _sweep_fields(entry: str) -> dict:
+    fields = {}
+    for line in entry.splitlines()[1:]:
+        match = _SWEEP_FIELD.fullmatch(line)
+        if match:
+            key, value = match.groups()
+            key = key.lower()
+            fields[key] = value.strip() if key not in fields and filled(value) else ""
+    return fields
+
+
+def _staged_sweeps(text: str | None) -> dict[str, tuple[str, int]]:
+    """Approved exploratory rules, with the first stage to run and the per-rule runtime limit."""
+    strategy = block("test-strategy", text)
+    if _SWEEP_POLICY not in strategy:
+        return {}
+    schedule = {}
+    for line in strategy.splitlines():
+        bullet = _BULLET.match(line)
+        if not bullet or not (head := _SWEEP_TAG.match(bullet[2])):
+            continue
+        br = head[1]
+        entries = sweep_entries(text, br)
+        if len(entries) != 1 or IN_SUITE in entries[0].splitlines()[0]:
+            continue
+        fields = _sweep_fields(entries[0])
+        stage, raw = fields.get("stage"), fields.get("budget (seconds)", "")
+        try:
+            budget = int(raw) if re.fullmatch(r"[0-9]+", raw) else 0
+        except ValueError:  # the interpreter may limit excessively long integer literals
+            budget = 0
+        if all(fields.get(key) for key in _SWEEP_FIELDS) and stage in _SWEEP_STAGES and budget > 0:
+            schedule[br] = (stage, budget)
+    return schedule
+
+
 def sweep_plan_problems(text: str | None = None) -> list[str]:
-    """Plan-gate problems: §2 lines that name a kind but don't parse as one, duplicate ids, unknown rule
-    kinds, and Invariant/Preservation rules without their four parts or without a §8.4 sweep entry
-    naming a generator and an oracle."""
+    """Validate input-space rules and any generated coverage the plan opts in to."""
     specs, probs = _parse_rules(text)
+    strategy = block("test-strategy", text)
+    modern = _SWEEP_POLICY in strategy
+    legacy_approval = not modern and "[sweep]" in strategy and ROOT is not None and approval_state(text)[0]
+    staged = _staged_sweeps(text)
+    for line in strategy.splitlines():
+        bullet = _BULLET.match(line)
+        if legacy_approval or not bullet or "[sweep]" not in bullet[2]:
+            continue
+        head = _SWEEP_TAG.match(bullet[2])
+        if not head or specs.get(head[1], {}).get("kind") not in SPACE_KINDS:
+            probs.append("§8.4: start each sweep entry with `BR-n [sweep]` naming an Invariant or Preservation rule: "
+                         + bullet[2])
     for br, s in specs.items():
         kind = s["kind"]
         if kind not in RULE_KINDS.values():
@@ -909,8 +970,24 @@ def sweep_plan_problems(text: str | None = None) -> list[str]:
                          f"e.g. `  - {miss[0]}: …`; Allowed changes may be `none`)")
         entries = sweep_entries(text, br)
         if not entries:
-            probs.append(f"{br} [{kind}] has no [sweep] entry in §8.4: a bullet with `{br} [sweep]` and the test, "
-                         "naming its `generator:` (dimensions, deterministic) and `oracle:`")
+            continue
+        exploratory = [e for e in entries if IN_SUITE not in e.splitlines()[0]]
+        if not exploratory and not modern and not legacy_approval:
+            probs.append(f"{br}: add `{_SWEEP_POLICY}` inside the §8.4 test strategy block for a new sweep")
+            continue
+        if exploratory and br not in staged and not legacy_approval:
+            if len(entries) != 1:
+                probs.append(f"{br}: use one §8.4 [sweep] entry per rule for an exploratory sweep")
+            else:
+                fields = _sweep_fields(exploratory[0])
+                missing = [key for key in _SWEEP_FIELDS if not fields.get(key)]
+                if missing:
+                    probs.append(f"{br}: its §8.4 [sweep] entry needs these sub-bullets: {', '.join(missing)}")
+                elif not modern:
+                    probs.append(f"{br}: add `{_SWEEP_POLICY}` inside the §8.4 test strategy block for a new sweep")
+                else:
+                    probs.append(f"{br}: its §8.4 [sweep] entry needs Stage: Build or Review and a positive "
+                                 "whole-number Budget (seconds)")
             continue
         def named(key: str, s: str):  # the key with a value after it, not a bare `oracle:`
             return re.search(rf"\b{key}\s*:[ \t]*[^\s<]", s, re.I)
@@ -938,10 +1015,18 @@ def sweep_tag_lines(src: str) -> list[str]:
     return [l for l in src.splitlines() if "[sweep]" in l and not l.lstrip().startswith(("#", "//"))]
 
 
-def missing_sweeps(text: str | None, tests_text: str) -> list[str]:
-    """Invariant/Preservation rules with no line in the tests holding both their id and `[sweep]`."""
+def missing_sweeps(text: str | None, tests_text: str, *, tracked_text: str | None = None) -> list[str]:
+    """Rules with a planned §8.4 sweep but no matching sweep tag in the tests."""
     tagged = sweep_tag_lines(tests_text)
+    if _SWEEP_POLICY in block("test-strategy", text):
+        all_ids = {br for line in tagged for br in _SWEEP_TAG.findall(line)}
+        tracked_ids = (all_ids if tracked_text is None else
+                       {br for line in sweep_tag_lines(tracked_text) for br in _SWEEP_TAG.findall(line)})
+        keep = in_suite_rules(text)
+        return [br for br, spec in rule_specs(text).items() if spec["kind"] in SPACE_KINDS and sweep_entries(text, br)
+                and br not in (tracked_ids if br in keep else all_ids)]
     return [br for br, s in rule_specs(text).items() if s["kind"] in SPACE_KINDS
+            and sweep_entries(text, br)
             and not any(re.search(rf"\b{re.escape(br)}\b", l) for l in tagged)]
 
 
@@ -990,25 +1075,154 @@ def tracked_sweep_tags(text: str | None, files: dict) -> list[tuple[str, str]]:
     this task added (task_added_text), so an earlier task's tag in a file this task edits isn't counted."""
     keep = in_suite_rules(text)
     brs = [br for br, s in rule_specs(text).items() if s["kind"] in SPACE_KINDS and br not in keep]
+    exact = _SWEEP_POLICY in block("test-strategy", text)
     out = []
     for f, src in files.items():
         lines = sweep_tag_lines(src)
-        out += [(f, br) for br in brs if any(re.search(rf"\b{re.escape(br)}\b", l) for l in lines)]
+        tags = {br for line in lines for br in _SWEEP_TAG.findall(line)} if exact else {
+            br for br in brs if any(re.search(rf"\b{re.escape(br)}\b", line) for line in lines)}
+        out.extend((f, br) for br in brs if br in tags)
     return out
 
 
-def sweep_test_names(files: dict, brs) -> set:
+def sweep_test_names(files: dict, brs, *, exact: bool = False) -> set:
     """(module, name) of each test whose own chunk carries `<BR> [sweep]` for one of `brs`: the test file's
     dotted module path (`tests/test_x.py` → `tests.test_x`) with its Python test function names, and
     with the titles of its it()/test() calls."""
-    names = set()
+    names, brs = set(), set(brs)
     for path, src in files.items():
         module = re.sub(r"\.[^./]+$", "", path).replace("/", ".")
+        if exact and path.endswith(".py"):
+            try:
+                pending = [(module, node) for node in ast.parse(src).body]
+            except SyntaxError:
+                continue
+            while pending:
+                qualifier, node = pending.pop()
+                if isinstance(node, ast.ClassDef):
+                    pending.extend((f"{qualifier}.{node.name}", child) for child in node.body)
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test"):
+                    if brs.intersection(_SWEEP_TAG.findall(ast.get_docstring(node) or "")):
+                        names.add((qualifier, node.name))
+            continue
         for chunk in test_chunks(src):
-            if any(re.search(rf"\b{re.escape(b)}\b", l) for l in sweep_tag_lines(chunk) for b in brs):
+            tags = sweep_tag_lines(chunk)
+            matching = (any(brs.intersection(_SWEEP_TAG.findall(line)) for line in tags) if exact else
+                        any(re.search(rf"\b{re.escape(b)}\b", line) for line in tags for b in brs))
+            if matching:
                 names.update((module, n) for n in re.findall(r"def\s+(test\w*)", chunk))
-                names.update((module, n) for n in re.findall(r"\b(?:it|test)(?:\.\w+)?\s*\(\s*['\"`]([^'\"`]+)", chunk))
+                names.update((module, re.sub(r"\\(['\"`\\])", r"\1", title))
+                             for _, title in re.findall(
+                                 r"\b(?:it|test)(?:\.\w+)?\s*\(\s*(['\"`])((?:\\.|(?:(?!\1).))*)\1",
+                                 chunk, re.S))
     return names
+
+
+def _sweep_batches(schedule: dict, files: dict) -> tuple[dict, list[str]]:
+    """Bind runnable locked files to rules. A file gets exactly one stage and budget."""
+    batches = {br: {} for br in schedule}
+    problems, owners = [], {}
+    for path, src in files.items():
+        rules = {br for line in sweep_tag_lines(src) for br in _SWEEP_TAG.findall(line)}
+        br = next(iter(rules)) if len(rules) == 1 else None
+        names = sweep_test_names({path: src}, [br], exact=True) if br in schedule else set()
+        if not names:
+            problems.append(f"{path}: expected tests tagged for exactly one approved exploratory sweep rule")
+            continue
+        batches[br][path] = src
+        for module, name in sorted(names):
+            # Some reporters omit package prefixes. Such results must still identify one test.
+            identifier = (module.rsplit(".", 1)[-1], name) if "[sweep]" not in name else ("", name)
+            previous = owners.setdefault(identifier, path)
+            if previous != path:
+                problems.append(f"{path}: sweep test {name} shares a report identifier with {previous}")
+    problems.extend(f"{br}: no generated sweep test file tagged `{br} [sweep]`" for br, files in batches.items()
+                    if not files)
+    return batches, problems
+
+
+def _sweep_result_problems(br: str, files: dict, results: dict) -> list[str]:
+    names = sweep_test_names(files, [br], exact=True)
+    passing = [(test.partition("::")[0].lstrip("."), test.partition("::")[2])
+               for test, outcome in results.items() if outcome == "passed"]
+    titles = {title for _, title in passing}
+    return [f"{br}: {name} did not report a passing result"
+            for module, name in sorted(names)
+            if not (name in titles if "[sweep]" in name else
+                    any(cls and (module.lstrip(".") == cls or module.endswith("." + cls))
+                        and name == title.partition("[")[0] for cls, title in passing))]
+
+
+def _in_suite_result_problems(text: str | None, files: dict, results: dict) -> list[str]:
+    """Require each planned in-suite sweep to identify a tagged test with a passing suite result."""
+    rules = in_suite_rules(text)
+    if not rules:
+        return []
+    def same_file(expected: str, reported: str) -> bool:
+        expected = Path(expected.replace("\\", "/")).as_posix()
+        actual = Path(reported).resolve() if Path(reported).is_absolute() else (ROOT / reported).resolve()
+        try:
+            reported = actual.relative_to(ROOT.resolve()).as_posix()
+        except ValueError:
+            return False
+        return reported == expected
+
+    def same_module(module: str, classname: str, source: str | None) -> bool:
+        raw = classname.replace("\\", "/")
+        if "/" in raw or Path(classname).is_absolute():
+            match = re.match(r"^(.*?\.(?:mjs|cjs|js|jsx|ts|tsx|py))(?:\.(.*))?$", raw, re.I)
+            if not match or not source:
+                return False
+            reported = match[1]
+            if Path(reported).is_absolute():
+                try:
+                    reported = Path(reported).resolve().relative_to(ROOT.resolve()).as_posix()
+                except ValueError:
+                    return False
+            else:
+                reported = Path(reported).as_posix()
+                while reported.startswith("./"):
+                    reported = reported[2:]
+            source = Path(source.replace("\\", "/")).as_posix()
+            file_module = re.sub(r"\.[^./]+$", "", source).replace("/", ".")
+            class_suffix = module[len(file_module):].lstrip(".") if module.startswith(file_module + ".") else ""
+            return reported == source and (match[2] or "").lstrip(".") == class_suffix
+        raw = re.sub(r"\.(?:mjs|cjs|js|jsx|ts|tsx|py)$", "", raw, flags=re.I)
+        return module.lstrip(".") == raw.lstrip(".")
+
+    problems = []
+    for br in sorted(rules):
+        planned = sweep_test_names(files, [br], exact=_SWEEP_POLICY in block("test-strategy", text))
+        if not planned:
+            problems.append(f"{br}: [in-suite] has no tagged test in the suite results")
+            continue
+        for module, name in sorted(planned):
+            source = next((path for path in files if
+                           re.sub(r"\.[^./]+$", "", path).replace("/", ".") == module), None)
+            if source is None and module:
+                source = next((path for path in files if path.endswith(".py") and
+                               module.startswith(re.sub(r"\.[^./]+$", "", path).replace("/", ".") + ".")),
+                              None)
+            passed = False
+            for test, outcome in results.items():
+                if outcome != "passed":
+                    continue
+                classname, _, title = test.partition("::")
+                title_match = name == title if "[sweep]" in name else name == title.partition("[")[0]
+                if not title_match:
+                    continue
+                reported_file = LAST_FILES.get(test)
+                if reported_file:
+                    origin_match = bool(source and same_file(source, reported_file)
+                                        and classname and same_module(module, classname, source))
+                else:
+                    origin_match = bool(source and classname and same_module(module, classname, source))
+                if origin_match:
+                    passed = True
+                    break
+            if not passed:
+                problems.append(f"{br}: {name} did not report a passing suite result")
+    return problems
 
 
 def is_tagged_sweep(junit_name: str, names: set) -> bool:
@@ -3409,7 +3623,7 @@ def run_suite(cfg: dict, gate: str, files=None, scope=None) -> tuple[int, str, d
 
 
 def run_sweeps(cfg: dict, gate: str, files: list[str], cache: str | None = None,
-               key: str | None = None) -> tuple[int, str, dict]:
+               key: str | None = None, *, budget: int | None = None) -> tuple[int, str, dict]:
     """The task's sweeps as their own pass (scope "sweep"), after the regression suite; returns
     run_tests's tuple, whose results are the sweeps' only. Sweep results stay in that channel: LAST_RESULTS
     and LAST_FILES keep the regression suite's (the next task's baseline, the red gate's `tests` and
@@ -3419,6 +3633,8 @@ def run_sweeps(cfg: dict, gate: str, files: list[str], cache: str | None = None,
     # one sweep at a time on the machine, and one worker inside it: `{concurrency}` is 1 in the sweep pass
     cfg = dict(cfg, test_cmd_files=[a.replace(CONC, "1") if isinstance(a, str) else a
                                     for a in cfg.get("test_cmd_files") or []])
+    if budget is not None:
+        cfg["suite_timeout"] = budget
     try:
         with sweep_lock(gate), suite_timer(gate, cache, key, scope="sweep") as run:
             ret = run_tests(cfg, files=files)
@@ -3929,14 +4145,28 @@ def reuse_anchored(entry: dict) -> bool:
         return False
 
 
-def reuse_checks_sweeps(entry: dict | None, rg_state) -> dict | None:
-    """The stored pass `entry`, or None when it can't stand in for a run: the task has sweeps (in its red-gate
-    snapshot) but the entry has no per-test sweep results (stored before they were kept), so its sweeps can't
-    be checked one by one. The one rule for both verify and `anchored_hit()`, so they always agree."""
+def reuse_checks_sweeps(entry: dict | None, rg_state, *, stage: str = "Review") -> dict | None:
+    """The stored pass if its locked sweeps are covered through stage. PASS always needs Review coverage."""
     if not entry:
         return None
     rg = json.loads(state_file(rg_state, "redgate.json") or "{}") if rg_state else {}
-    if rg.get("sweeps") and not isinstance(entry.get("sweep_results"), dict):
+    results = entry.get("sweep_results")
+    if results is not None and (not isinstance(results, dict) or any(value != "passed" for value in results.values())):
+        return None
+    schedule = _staged_sweeps(None)
+    if schedule:
+        locked = json.loads(state_file(rg_state, SWEEPS_RECORD) or "{}") if rg_state else {}
+        pre = SWEEPS + "/"
+        globs = load_config()["test_globs"]
+        files = {path: src for path, src in locked.items() if path in (rg.get("sweeps") or {})
+                 and matches(path[len(pre):], globs)}
+        batches, problems = _sweep_batches(schedule, files)
+        if problems or any(_sweep_result_problems(br, sources, results or {}) for br, sources in batches.items()
+                           if stage == "Review" or schedule[br][0] == "Build"):
+            return None
+    elif rg.get("sweeps") and not results:
+        return None
+    if any((results or {}).get(name) != "passed" for name in rg.get("sweep_tests", [])):
         return None
     return entry
 
@@ -3974,6 +4204,8 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
     (info if ok else fails).append(f"Plan approval: {msg}")
     rg_ok, rg_msg, rg_state = redgate_state()
     (info if rg_ok else fails).append(f"Red gate: {rg_msg}")
+    schedule = _staged_sweeps(text)
+    stage = "Review" if get_status(text) == "Review" else "Build"
 
     appr = latest("harness: plan-approved")  # the code baseline for the scans below, even after config amendments
     cfg_row = effective_approved_row()        # the config to compare with: the latest amendment, else the approval
@@ -3983,7 +4215,7 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
         if approved_cfg != live_cfg:
             fails.append(f"Anti-gaming: {LIVE}/config.json changed after the plan was approved")
 
-    if rg_ok:
+    if rg_ok and ok:
         rg_sha = snap_of(rg_state)
         # 1. test integrity: red-gate tests and protected files byte-identical
         rg_blobs = {}  # path -> blob id at the red gate (-z: paths are never quoted)
@@ -4036,19 +4268,39 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
             elif now_sweeps[f] != rg_sweeps[f]:
                 fails.append(f"Anti-gaming: sweep file modified after red gate: {f}")
         sweeps = [f for f in task_sweep_files(cfg) if f in rg_sweeps]
+        batches = {}
+        sweep_problems = []
+        if schedule:
+            locked = json.loads(state_file(rg_state, SWEEPS_RECORD) or "{}")
+            batches, sweep_problems = _sweep_batches(schedule, {f: locked[f] for f in sweeps if f in locked})
+            fails.extend(f"Sweep plan: {problem}" for problem in sweep_problems)
+            deferred = [br for br in schedule if stage == "Build" and schedule[br][0] == "Review"]
+            if deferred:
+                info.append(f"Task sweeps scheduled for Review: {', '.join(deferred)}")
 
         # 2. green: full suite passes and every red-gate test now passes. A fully passing run of the
         #    suite and the probes on exactly this code is reused for a while (see reuse_key).
         saved = probes()
         key = reuse_key(cfg, saved, rg_state, appr[1] if appr else "")
         cache, hit = verify_reuse_decision(key, fresh)
-        if hit and require_anchor and not reuse_anchored(hit):  # downgrade only: an unanchored hit runs
+        # Completing Review evidence writes a new anchor. Only extend suite and probe evidence that
+        # already had a trusted anchor, or run those checks again before anchoring the combined pass.
+        if hit and (require_anchor or (schedule and stage == "Review")) and not reuse_anchored(hit):
             cache, hit = "miss", None
-        if hit and not reuse_checks_sweeps(hit, rg_state):
+        if hit and not reuse_checks_sweeps(hit, rg_state, stage="Build"):
             cache, hit = "miss", None  # stored before sweep results were kept: they can't be checked, so run
+        if hit and _SWEEP_POLICY in block("test-strategy", text) and in_suite_rules(text):
+            # The cache stores JUnit identities, not its optional `file` attributes. Reuse only when each
+            # planned in-suite result's classname still identifies its source; otherwise run the suite again.
+            LAST_FILES.clear()
+            task_sources = {f: (ROOT / f).read_text(encoding=UTF8, errors="ignore")
+                            for f in task_test_files(cfg) if (ROOT / f).is_file()}
+            if _in_suite_result_problems(text, task_sources, hit.get("results") or {}):
+                cache, hit = "miss", None
         LAST_VERIFY.update(cache=cache, key=key, label=hit.get("label", "?") if hit else None)
-        gate = "review" if get_status(text) == "Review" else "verify"
+        gate = "review" if stage == "Review" else "verify"
         reused, sweep_rc, leaked, sresults = "", 0, [], {}
+        ran_sweep = False
         if hit:
             with base_lock():
                 restore_aside()  # what a run would have done: put back copies a killed run left aside
@@ -4056,6 +4308,7 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
             sresults = dict(hit.get("sweep_results") or {})
             LAST_RESULTS.clear()
             LAST_RESULTS.update(results)
+            LAST_FILES.clear()  # reuse entries carry test identities, not junit file provenance
             probe_runs = [(p, 0, "") for p in saved]
             reused = f"; cached, key {key[:SHORT_KEY]}, passed {hit.get('label', '?')}; `verify --fresh` re-runs"
             record_suite_run(gate, duration_s=0, result="pass", cache="hit", key=key)
@@ -4067,7 +4320,7 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
                     leaked = suite_ran_sweeps(results)
                     probe_runs = run_probes(saved)
                     run["rc"] = rc
-                if sweeps:  # their own pass, after the regression suite; their results stay apart
+                if sweeps and not schedule:  # legacy sweeps keep their own pass and locked IDs
                     src, sout, sresults = run_sweeps(cfg, gate, sweeps, cache, key)
                     sweep_rc = src
                     if src:
@@ -4078,8 +4331,31 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
             for label, n in LEFTOVERS:
                 warns.append(f"Suite cleanup: {label} left {n} entries in its temp folder (more than "
                              f"{LEFTOVER_LIMIT}); the suite's own clean-up looks broken")
+        if schedule and not sweep_problems and rg_sweeps == now_sweeps:
+            for br, sources in batches.items():
+                planned_stage, budget = schedule[br]
+                if stage == "Build" and planned_stage == "Review":
+                    continue
+                if not _sweep_result_problems(br, sources, sresults):
+                    info.append(f"Task sweep: {br} passed (reused verification evidence)")
+                    continue
+                ran_sweep = True
+                try:
+                    src, sout, outcomes = run_sweeps(cfg, gate, list(sources), cache, key, budget=budget)
+                except SuiteTimeout:
+                    sweep_rc = 124
+                    fails.append(f"Task sweep: {br} timed out after {budget} s in {stage}")
+                    continue
+                problems = _sweep_result_problems(br, sources, outcomes)
+                if src or problems or any(o != "passed" for o in outcomes.values()) or sresults.keys() & outcomes.keys():
+                    sweep_rc = src or 1
+                    details = "\n".join(problems) or tail(sout) or "duplicate or non-passing test results"
+                    fails.append(f"Task sweep: {br} failed in {stage} (exit {src})\n```\n{details}\n```")
+                else:
+                    sresults.update(outcomes)
+                    info.append(f"Task sweep: {br} passed in {stage} ({len(outcomes)} test(s), {budget} s budget)")
         TEL["reused"] = bool(hit)
-        green = rc == 0 and sweep_rc == 0 and not leaked
+        green = rc == 0 and sweep_rc == 0 and not leaked and not sweep_problems and rg_sweeps == now_sweeps
         if leaked:
             fails.append("Sweep isolation: " + sweep_leak_message(leaked))
         if rc != 0:
@@ -4103,6 +4379,13 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
                 elif outcome != "passed":
                     green = False
                     fails.append(f"Green gate: {what} is {outcome}: {name}")
+        if _SWEEP_POLICY in block("test-strategy", text):
+            task_sources = {f: (ROOT / f).read_text(encoding=UTF8, errors="ignore")
+                            for f in task_test_files(cfg) if (ROOT / f).is_file()}
+            in_suite_problems = _in_suite_result_problems(text, task_sources, results)
+            if in_suite_problems:
+                green = False
+                fails.extend(f"Green gate: in-suite sweep: {problem}" for problem in in_suite_problems)
         # the sweep channel gets the same per-test checks, against its own results (a sweep that skips or
         # stops running exits 0, so the exit code alone can't tell)
         sweeps_ok = not sweep_rc
@@ -4112,7 +4395,7 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
                 green = sweeps_ok = False
                 fails.append(f"Green gate: red-gate test no longer runs: {name}" if outcome is None
                              else f"Green gate: red-gate test is {outcome}: {name}")
-        if sweeps and sweeps_ok:
+        if sweeps and not schedule and sweeps_ok:
             info.append(f"Task sweeps: all {len(sweeps)} file(s) pass{reused}")
 
         # 2b. saved probes: every sweep a reviewer saved still passes (run from the audit-trail copy)
@@ -4131,14 +4414,14 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
                 fails.append(f"Saved probe: {p.get('id', '?')} was promoted, but {why}. Restore it, or promote "
                              "the probe to another test (`light-harness probe promote`)")
         TEL.update(probes=len(saved), probes_failing=len(failing))
-        if not hit:
+        if not hit or ran_sweep:
             # Store only a fully passing run, and only if the key is the same after the run as before it
             # (this catches code left changed by the run; a swap that is undone before the run ends can
             # still store a pass, and `verdict pass` trusts it like any other). The stored pass is anchored
             # in the audit trail, and `verdict pass` reuses only an anchored one, so a cache file written by
             # other means can't pass the final gate. Any other real run drops the stored one, so a failing
             # `verify --fresh` is never followed by a reused pass.
-            sweep_results = sresults if sweeps else None
+            sweep_results = sresults if sresults or (sweeps and not schedule) else None
             if green and not failing and reuse_key(cfg, probes(), rg_state, appr[1] if appr else "") == key:
                 store_reuse(key, out, results, sweep_results)
                 anchor_reuse(key, results, sweep_results)
@@ -4206,7 +4489,7 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
                 fails.append(f"Anti-drift: {f} changed but is outside §8.1 scope and not declared in §10.3")
 
     # 5. traceability: every AC exercised by this task's tests (earlier tasks may reuse AC ids), and
-    #    every rule over an input space swept by a [sweep]-tagged test
+    #    each planned sweep has a tagged test
     texts = {f: (ROOT / f).read_text(encoding=UTF8, errors="ignore")
              for f in task_test_files(cfg) if (ROOT / f).is_file()}
     sweep_texts = [(ROOT / f).read_text(encoding=UTF8, errors="ignore")
@@ -4218,12 +4501,13 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
     else:
         info.append(f"Traceability: all {len(acs(text))} ACs referenced by this task's tests")
     specs = rule_specs(text)
-    swept = [b for b, s in specs.items() if s["kind"] in SPACE_KINDS]
-    for b in missing_sweeps(text, alltests):
+    swept = [b for b, s in specs.items() if s["kind"] in SPACE_KINDS and sweep_entries(text, b)]
+    unswept = missing_sweeps(text, alltests, tracked_text="\n".join(texts.values()))
+    for b in unswept:
         fails.append(f"Traceability: {b} [{specs[b]['kind']}] has no generated sweep test tagged `{b} [sweep]` "
                      "in this task's tests")
-    if swept and not missing_sweeps(text, alltests):
-        info.append(f"Traceability: {', '.join(swept)} swept by [sweep]-tagged tests")
+    if swept and not unswept:
+        info.append(f"Traceability: {', '.join(swept)} covered by [sweep]-tagged tests")
     if task_level(text) == "small":  # #22: no multi-megabyte goldens on a small task, tracked or in the sweep
         for f, n in oversized_test_files(task_test_files(cfg) + _sweep_dir_files()):  # folder (#37 puts them there)
             fails.append(f"Golden size: {f} is {human_size(n)} ({n:,} bytes); a small task allows test files up to "
@@ -4785,7 +5069,11 @@ def cmd_status(args):
     print(f"Task:      {slug} (folder {ROOT}, branch {TASK_PREFIX}{slug})")
     if base:
         print(f"Base:      {snap_of(base[1])[:8]} {base[2].removeprefix('harness: ')}")
-    swept = [f"{b} [{s['kind']}]" for b, s in rule_specs(text).items() if s["kind"] in SPACE_KINDS]
+    schedule = _staged_sweeps(text)
+    routine = in_suite_rules(text) if _SWEEP_POLICY in block("test-strategy", text) else set()
+    swept = [f"{b} [{s['kind']}]" for b, s in rule_specs(text).items()
+             if s["kind"] in SPACE_KINDS and b not in schedule and b not in routine and sweep_entries(text, b)]
+    staged = [f"{br} ({stage}, {budget} s)" for br, (stage, budget) in schedule.items()]
     amended = effective_approved_row() if ok else None
     amended = amended if amended and amended[2].startswith(AMEND_EVENT) else None
     try:
@@ -4800,6 +5088,7 @@ def cmd_status(args):
           + f"ACs:       {', '.join(acs(text)) or 'none'}\n"
           + (f"Sweeps:    {', '.join(swept)} (each needs an independent sweep; sweepers run one at a time, "
              "through `light-harness sweep-run`)\n" if swept else "")
+          + (f"Planned sweeps: {', '.join(staged)}\n" if staged else "")
           + f"Contract:  {CONTRACT}\nNext:      {nxt}")
 
 
@@ -5334,6 +5623,13 @@ def cmd_redgate(args):
         except UnicodeDecodeError:
             die(f"{f} isn't UTF-8 text; keep the sweep folder to text files")
     tracked = {f: (ROOT / f).read_text(encoding=UTF8, errors="ignore") for f in mine if (ROOT / f).is_file()}
+    schedule = _staged_sweeps(text)
+    if schedule:
+        _, problems = _sweep_batches(schedule, {f: sweep_texts[f] for f in sweeps})
+        if problems:
+            die("Sweep plan: " + "\n".join(problems))
+    elif snap and not any(sweep_entries(text, br) and br not in in_suite_rules(text) for br in rule_specs(text)):
+        die("Sweep plan: task sweep files require an approved exploratory [sweep] entry in §8.4")
     alltests = "\n".join(list(tracked.values()) + [sweep_texts[f] for f in sweeps])
     missing = [a for a in acs(text) if not re.search(rf"\b{a}\b", "\n".join(tracked.values()))]
     if missing:
@@ -5347,12 +5643,12 @@ def cmd_redgate(args):
             + f". Move the sweep there; or, for a cheap sweep the plan keeps in the suite, mark its §8.4 entry "
             f"`BR-n [sweep] {IN_SUITE}` during /light-harness:task-plan (before approval).")
     specs = rule_specs(text)
-    unswept = missing_sweeps(text, alltests)
+    unswept = missing_sweeps(text, alltests, tracked_text="\n".join(tracked.values()))
     if unswept:
-        die("these rules hold for every input, but this task's tests have no generated sweep for them: "
+        die("these approved sweep rules have no generated sweep in this task's tests: "
             + ", ".join(f"{b} [{specs[b]['kind']}]" for b in unswept)
             + ". Write the sweep from the §8.4 entry and tag it with `BR-n [sweep]` in its docstring or title.")
-    preserve = [b for b, s in specs.items() if s["kind"] == "Preservation"]
+    preserve = [b for b, s in specs.items() if s["kind"] == "Preservation" and sweep_entries(text, b)]
     # With test_cmd_files, only this task's test files run (#31): its code files, not data files such as
     # fixtures under tests/. verify still runs the whole suite. Without a recorded baseline the red gate
     # can't tell existing tests from new ones in a changed file, so it runs the whole suite as before.
@@ -5378,7 +5674,7 @@ def cmd_redgate(args):
     if leaked:
         die("Sweep isolation: " + sweep_leak_message(leaked))
     sresults = {}
-    if sweeps:  # their own pass, after the regression suite; their results stay apart from the suite's
+    if sweeps and not schedule:  # existing approvals keep the red-gate sweep pass
         src, sout, sresults = run_sweeps(cfg, "redgate", sweeps)
         if not sresults and (src == 0 or src in cfg["red_exit_codes"]):
             die(f"the sweep pass (exit {src}) wrote no junit results for its {len(sweeps)} file(s), so its tests "
@@ -5435,7 +5731,7 @@ def cmd_redgate(args):
         meta.update(mode="scoped", files=run_files)
     if snap:
         meta["sweeps"] = snap
-    if sweeps:  # checked one by one at verify, apart from `tests`
+    if sresults:  # checked one by one at verify, apart from `tests`
         meta["sweep_tests"] = sorted(sresults)
     if existing_skipped:  # verify lets them keep skipping
         meta["existing_skipped"] = existing_skipped

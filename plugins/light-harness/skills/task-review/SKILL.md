@@ -19,21 +19,18 @@ You are running **/light-harness:task-review**.
 
 2. If status is Build, run `light-harness set-status Review --task <name>`. This re-runs full verification (it reuses the implementer's passing run if the code hasn't changed since) and refuses to enter Review if it fails. On refusal, report the failures and tell the human to run `/light-harness:task-implement`.
 
-3. **Start the reviewer and the sweepers together.** Run `light-harness status --task <name>`:
-   - Its `Sweeps:` line lists the Invariant/Preservation BRs. Sweepers run **one at a time**, one after another: no two sweeps run at once on the machine, and each sweeper runs its sweep through `light-harness sweep-run --`, which holds the machine-wide sweep lock. (The config's `parallel` is still accepted but no longer starts several sweepers.)
+3. **Start the independent reviewer.** Run `light-harness status --task <name>`. The reviewer runs `verify` in Review, checks ACs and business rules, and assesses evidence for each item on `Planned sweeps:`. `verify` completes approved Review-stage sweeps and reuses eligible Build evidence.
+   - Start sweepers only for existing independent obligations on `Sweeps:`. Sweepers run **one at a time**, one after another, through `light-harness sweep-run --`, which holds the machine-wide sweep lock.
    - On a re-review (the audit trail from `light-harness log --task <name>` has an earlier verdict), sweep:
      - the rules whose code changed since the **last `verdict` event**: run `git diff <its code snapshot>` in the task folder. Not the newest `review-requested`, which step 2 just recorded for this round.
      - any rule that an Open or Fixed issue in §11.2 names
 
-     The reviewer may sweep more rules itself.
-
-   In **one message**, start the reviewer and the first sweeper:
-   - **The `light-harness:reviewer` subagent** with this brief: "Review the implementation independently against contract.md: re-run verify, check every AC with evidence (§11.1), check business rules, plan conformance, deviations, test quality and gaming. Sweepers are sweeping <BR ids, or: no rules>. Don't sweep those; I'll send you their report files to check and reproduce. For any other Invariant or Preservation BR, decide yourself whether it needs a sweep (see your instructions) and do it. Log issues in §11.2 with severity and a defect Class, and re-check any existing ones over their whole class. If this is a re-review, scope it to what changed since the last verdict (see your instructions). Don't give a verdict until I've sent you the sweep reports."
+   - **The `light-harness:reviewer` subagent** brief: "Review independently against contract.md. Run verify in Review, check every AC in §11.1, and assess business rules, plan conformance, deviations, test quality and gaming. Check planned sweep evidence against §8.4 and summarize it in §11.3. Log issues with severity and a defect Class, and scope a re-review to the changes and existing issues. If your brief names legacy sweeper rules, wait for their reports before recommending a verdict."
    - **One `light-harness:sweeper` subagent.** When it finishes, start the next, one after another, until every rule to sweep is covered. To keep the rounds few, give a sweeper several rules. Brief each one: "Task folder <path>, task <name>, contract <path>. Review round <N>. Sweep <BR ids> independently against each rule's oracle, with base copies from `light-harness baseline --task <name> --out <a new temp folder of your own>`. Run your sweep through `light-harness sweep-run -- <command>`. Write your report to <a temp file path, one per sweeper> and return that path."
      - The review round is on the `Review:` line of `light-harness status` (1 + the times the task entered Rework).
      - From round 2, add to the brief each of its rules' `Frozen generator BR-n: …; seed …` lines from §11.3: "Re-run this frozen generator unchanged, plus dimensions for the code the rework changed. Report any new dimensions separately." Sweepers in round 1 report their generator; the reviewer records it there.
 
-   No rules to sweep: start only the reviewer, and tell it there are no sweepers.
+   When `Sweeps:` is absent, start only the reviewer and continue to step 5 when it returns.
    Pass every subagent the task folder, the task name and the contract path. Don't pass anyone your own opinion of the work. Each must judge from the contract, code, tests and git history.
 
 4. **Hand the sweep reports to the reviewer.** Ignore any verdict in the reviewer's first reply: until it has the sweep reports, it should return interim findings only.

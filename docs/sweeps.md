@@ -20,6 +20,11 @@ moved. Each of those calls the same check function as its sweep, so the two can'
 | `test_br7_sweep_fresh_verdict_matches_base` | 30 | new `test_br7_sample_fresh_verdict_matches_base` (two of the twelve cells against the same golden); `test_verdict_final.py::test_rule4_fresh_after_key_change_runs_and_passes` |
 | `test_ac2_br2_sweep_fail_closed` | 28 | new `test_ac2_br2_sample_fail_closed` (every interpreter state × {Read a task file, Edit `.env`} × {python3 3.9+, no Python}) |
 
-Task sweeps are a different thing. A task's own sweeps live in `.tasks/<name>/.light-harness/sweeps/` and run in
-the gates' sweep pass. They never carry `@pytest.mark.sweep`: this repo's `addopts` would deselect them there, the
-pass would exit 5 ("no tests ran"), and the red gate would report it as a collection error.
+Exploratory task sweeps are opt-in. An approved `BR-n [sweep]` entry in §8.4 schedules them for verification
+in Build or Review. Their files live in `.tasks/<name>/.light-harness/sweeps/`, outside routine discovery.
+They never carry `@pytest.mark.sweep`. This repo's `addopts` would deselect them, and the sweep pass would
+fail verification for missing results.
+
+For the next small story comparable to the 2.2.0 trial, record elapsed time from task start to PASS, actual
+sweep time, and review rounds. The trial recorded two review rounds and 1 h 45 min for round two. Compare
+the available measures before piloting pre-verification adversarial review.

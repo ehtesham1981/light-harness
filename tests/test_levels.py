@@ -29,7 +29,8 @@ import verdict_lab as VL  # noqa: E402
 
 
 def contract(level: str = "", questions: str = "", rules: str = "", sweeps: str = "", others: str = "none") -> str:
-    return P.build(level, questions, rules, sweeps, others)
+    strategy = H._SWEEP_POLICY + "\n" + sweeps if sweeps else ""
+    return P.build(level, questions, rules, strategy, others)
 
 
 def small(**kw) -> str:
@@ -186,16 +187,21 @@ def test_ac3_ex4_standard_has_no_cap():
 
 
 # --- AC-3: sweep size on small (BR-4) -------------------------------------------------------------------
+def planned_sweep(br: str = "BR-2", extra: tuple = ()) -> str:
+    fields = ("Supported inputs: list sizes and amounts", "Fallback: reject invalid values",
+              "Stage: Build", "Budget (seconds): 30")
+    return P.sweep(br=br, extra=fields + extra)
+
+
 def inv_with_sweep(br: str, extra: tuple, tag: str = "Invariant") -> dict:
-    return {"rules": P.invariant(br=br, tag=tag), "sweeps": P.sweep(br=br, extra=extra)}
+    return {"rules": P.invariant(br=br, tag=tag), "sweeps": planned_sweep(br=br, extra=extra)}
 
 
 def test_ac3_ex5_sample_5000_fails():
     """AC-3 EX-5 BR-4: a small plan whose BR-2 sweep entry says `sample: 5000, seed: 7` fails, naming BR-2 and the
     200-case cap (and what is wrong: the 5000)."""
     rules = P.invariant()
-    sweeps = ("- BR-2 [sweep] tests/test_summary.py::test_br2_sweep … sample: 5000, seed: 7\n"
-              "  - generator: list sizes × amounts\n  - oracle: the clamped sum\n")
+    sweeps = planned_sweep(extra=("sample: 5000", "seed: 7"))
     text = small(rules=rules, sweeps=sweeps)
     probs = H.small_plan_problems(text)
     assert len(probs) == 1, probs
@@ -237,7 +243,7 @@ def test_ac3_sample_and_seed_boundaries(why, extra, ok, br):
 def test_ac3_sample_finding_per_rule():
     """AC-3 BR-4: two tagged rules, one with a valid entry and one without a seed: only the second is named."""
     rules = P.invariant(br="BR-2") + P.preservation(br="BR-3")
-    sweeps = P.sweep(br="BR-2", extra=("seed: 1", "sample: 150")) + P.sweep(br="BR-3", extra=("sample: 150",))
+    sweeps = planned_sweep(br="BR-2", extra=("seed: 1", "sample: 150")) + planned_sweep(br="BR-3", extra=("sample: 150",))
     probs = H.small_plan_problems(small(rules=rules, sweeps=sweeps))
     assert len(probs) == 1, probs
     assert_sample_problem(probs[0], "BR-3")
@@ -254,7 +260,7 @@ def test_ac3_ex6_critical_rule_sweeps_in_full(tag):
     finding; rule_specs reads it as its kind plus critical."""
     kind = "Preservation" if "preserv" in tag.lower() else "Invariant"
     rule = P.preservation(tag=tag) if kind == "Preservation" else P.invariant(tag=tag)
-    text = small(rules=rule, sweeps=P.sweep())
+    text = small(rules=rule, sweeps=planned_sweep())
     assert H.small_plan_problems(text) == []
     assert H.check_plan(text) == []
     spec = H.rule_specs(text)["BR-2"]
@@ -264,10 +270,10 @@ def test_ac3_ex6_critical_rule_sweeps_in_full(tag):
 def test_ac3_critical_modifier_on_standard_and_plain_tags():
     """AC-3 BR-4 (Q4): on a standard plan `[Invariant, critical]` is read as Invariant (no unknown-kind finding);
     a plain `[Invariant]` rule has critical False."""
-    text = contract(level=P.level_line("standard"), rules=P.invariant(tag="Invariant, critical"), sweeps=P.sweep())
+    text = contract(level=P.level_line("standard"), rules=P.invariant(tag="Invariant, critical"), sweeps=planned_sweep())
     assert H.check_plan(text) == []
     assert H.rule_specs(text)["BR-2"]["kind"] == "Invariant" and H.rule_specs(text)["BR-2"]["critical"] is True
-    plain = contract(rules=P.invariant(), sweeps=P.sweep())
+    plain = contract(rules=P.invariant(), sweeps=planned_sweep())
     assert H.rule_specs(plain)["BR-2"]["critical"] is False
 
 
@@ -285,7 +291,7 @@ def test_ac3_findings_appended_in_order():
     """AC-3 AC-9 BR-3 BR-4 BR-12 (A13): new findings come after every existing one, in the order cap, sweep size,
     fail-safe."""
     rules = P.invariant(br="BR-2") + P.invariant(br="BR-3", uf="a cached result is reused")
-    sweeps = P.sweep(br="BR-2", extra=("seed: 7", "sample: 900")) + P.sweep(br="BR-3", extra=("seed: 7", "sample: 9"))
+    sweeps = planned_sweep(br="BR-2", extra=("seed: 7", "sample: 900")) + planned_sweep(br="BR-3", extra=("seed: 7", "sample: 9"))
     text = small(questions=qs(7), rules=rules, sweeps=sweeps, others="one")
     probs = H.check_plan(text)
     assert len(probs) == 4, probs
@@ -299,11 +305,11 @@ def test_ac3_findings_appended_in_order():
 def test_ac9_ex9_stale_pass_reused_needs_failsafe():
     """AC-9 EX-9 BR-12: a standard [Invariant] rule with `Unacceptable failure: a stale pass is reused` and no
     `Fail-safe:` fails check plan naming the rule; with a `- Fail-safe: …` sub-bullet it passes."""
-    text = contract(level=P.level_line("standard"), rules=P.invariant(uf="a stale pass is reused"), sweeps=P.sweep())
+    text = contract(level=P.level_line("standard"), rules=P.invariant(uf="a stale pass is reused"), sweeps=planned_sweep())
     assert H.failsafe_problems(text) == [P.FAILSAFE_MSG.format(br="BR-2")]
     assert H.check_plan(text) == [P.FAILSAFE_MSG.format(br="BR-2")]
     ok = contract(rules=P.invariant(uf="a stale pass is reused", failsafe="on doubt, run the full suite"),
-                  sweeps=P.sweep())
+                  sweeps=planned_sweep())
     assert H.failsafe_problems(ok) == []
     assert H.check_plan(ok) == []
 
@@ -319,7 +325,7 @@ SKIP_WORDINGS = ["a test is skipped", "a result is cached and shown", "the probe
 def test_ac9_skip_wordings_need_failsafe(uf, br):
     """AC-9 BR-12 (A14): each skip-type stem (skip, cache, not run, bypass, omit, reuse, stale, isn't run, never
     run, not re-run; any case) in an [Invariant] rule's Unacceptable failure needs a Fail-safe."""
-    text = contract(rules=P.invariant(br=br, uf=uf), sweeps=P.sweep(br=br))
+    text = contract(rules=P.invariant(br=br, uf=uf), sweeps=planned_sweep(br=br))
     assert H.failsafe_problems(text) == [P.FAILSAFE_MSG.format(br=br)]
     assert H.check_plan(text) == [P.FAILSAFE_MSG.format(br=br)]
 
@@ -334,12 +340,12 @@ def test_ac9_no_finding_without_skip_or_on_preservation(kind, uf):
     """AC-9 BR-12: a non-skip wording on an Invariant rule, and skip wording on a Preservation rule, give no
     fail-safe finding."""
     rule = P.invariant(uf=uf) if kind == "Invariant" else P.preservation(uf=uf)
-    text = contract(rules=rule, sweeps=P.sweep())
+    text = contract(rules=rule, sweeps=planned_sweep())
     assert H.failsafe_problems(text) == []
     assert H.check_plan(text) == []
     # control: the same contract with a skip-type Invariant beside it is refused, naming only that rule
     both = contract(rules=rule + P.invariant(br="BR-3", uf="a stale pass is reused"),
-                    sweeps=P.sweep() + P.sweep(br="BR-3"))
+                    sweeps=planned_sweep() + planned_sweep(br="BR-3"))
     assert H.failsafe_problems(both) == [P.FAILSAFE_MSG.format(br="BR-3")]
 
 
@@ -349,7 +355,7 @@ def test_ac9_failsafe_belongs_to_its_rule():
     rules = (P.invariant(br="BR-2", uf="a stale pass is reused", failsafe="on doubt, run it all")
              + P.invariant(br="BR-3", uf="a cached answer is reused")
              + P.invariant(br="BR-6", uf="the probe is skipped"))
-    text = contract(rules=rules, sweeps=P.sweep(br="BR-2") + P.sweep(br="BR-3") + P.sweep(br="BR-6"))
+    text = contract(rules=rules, sweeps=planned_sweep(br="BR-2") + planned_sweep(br="BR-3") + planned_sweep(br="BR-6"))
     assert H.failsafe_problems(text) == [P.FAILSAFE_MSG.format(br="BR-3"), P.FAILSAFE_MSG.format(br="BR-6")]
     assert not any("Fail-safe" in p and "doesn't state" in p for p in H.check_plan(text))
 
