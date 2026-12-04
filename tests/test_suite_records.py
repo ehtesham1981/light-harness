@@ -338,7 +338,7 @@ def test_ac2_verify_times_tests_and_probes():
     assert len(gate_assigns) == 1
     expr = compile(ast.Expression(gate_assigns[0].value), "<gate>", "eval")
     for status, gate in (("Review", "review"), ("Build", "verify"), ("Rework", "verify")):
-        assert eval(expr, {"get_status": lambda text=None, s=status: s, "text": "x"}) == gate
+        assert eval(expr, {"get_status": lambda text=None, s=status: s, "text": "x", "stage": status}) == gate
 
 
 # --- AC-3: the reuse hit record ----------------------------------------------------------------------
@@ -466,6 +466,7 @@ def test_issue58_gate_uses_one_snapshot(monkeypatch, tmp_path, capsys):
     cache_result, hit = harness.verify_reuse_decision(old_key, False, entry=snapshot)
     assert cache_result == "hit" and hit is snapshot
     monkeypatch.setattr(harness, "state_file", lambda *_: '{"sweeps": {"a": "hash"}}')
+    monkeypatch.setattr(harness, "_staged_sweeps", lambda text=None: [])
     monkeypatch.setattr(harness, "trail_anchor", lambda: {"digest": "different"})
     assert harness.reuse_checks_sweeps(hit, "red-gate") is None
     assert not harness.reuse_anchored(hit)
