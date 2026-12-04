@@ -597,10 +597,15 @@ c = """<!-- harness:plan -->
 - BR-11 [Nonsense]: what
 <!-- /harness:rules -->
 <!-- harness:test-strategy -->
+<!-- sweep-policy: opt-in -->
 - AC-1 → tests/t.py
   - BR-2 [sweep] tests/t.py::test_sweep
     - generator: full cross product
     - oracle: golden file from the base commit
+    - Supported inputs: a × b
+    - Fallback: keep the base result
+    - Stage: Build
+    - Budget (seconds): 30
 - BR-10 [sweep] tests/u.py, generator: random seed 7 (no oracle named)
 <!-- /harness:test-strategy -->
 <!-- /harness:plan -->"""
@@ -785,7 +790,7 @@ check '! $H check plan $X > "$W/cp.out" 2>&1 && grep -q "BR-2.*Oracle" "$W/cp.ou
 nok $H set-status Plan $X
 edit "$K" "  - Unacceptable failure: allowed now but blocked before is never" "  - Oracle: blocked() at the base commit (light-harness baseline src/guard.py)
   - Unacceptable failure: allowed now but blocked before is never"
-check '! $H check plan $X > "$W/cp.out" 2>&1 && grep -q "BR-2.*\[sweep\]" "$W/cp.out"' "a Preservation BR without a §8.4 sweep passed the plan gate"
+ok  $H check plan $X # a Preservation rule does not require a generated sweep before opt-in
 edit "$K" "- AC-2 → tests/test_guard.py: the BR-2 sweep" "- AC-2 → tests/test_guard.py: the BR-2 sweep
   - BR-2 [sweep] [in-suite] test_ac2_br2_sweep: every generated command against a golden file
     - generator: full cross product of 7 prefixes (4 the rule doesn't know) × 7 bodies × 4 separators"
@@ -849,7 +854,7 @@ def test_ac2_br2_sweep():
     assert diffs == [], f"{len(diffs)} of {len(GOLDEN)} differ: {diffs[:20]}"
 EOF
 check '[ "$(wc -l < "$D/tests/golden_guard.json")" -gt 190 ]' "the golden file wasn't generated from the base copy"
-check '! $H redgate $X > "$W/rg.out" 2>&1 && grep -q "BR-2" "$W/rg.out"' "red gate accepted a Preservation BR without a [sweep] test"
+check '! $H redgate $X > "$W/rg.out" 2>&1 && grep -q "BR-2" "$W/rg.out"' "red gate accepted an opted-in Preservation sweep without its tagged test"
 edit "$D/tests/test_guard.py" '"""AC-2: all' '"""AC-2 BR-2 [sweep]: all'
 printf 'from src.guard import blocked\ndef test_ac1_cat():\n    """AC-1"""\n    assert blocked("cat logs/app.log") is False\n' > "$D/tests/test_cat.py"
 check '! $H redgate $X > "$W/rg.out" 2>&1 && grep -qx "  tests.test_cat::test_ac1_cat" "$W/rg.out" && ! grep -qx "  tests.test_guard::test_ac2_br2_sweep" "$W/rg.out"' "red gate accepted a non-sweep test passing on the stubs, or refused the sweep"

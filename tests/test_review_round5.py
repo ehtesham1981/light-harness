@@ -17,11 +17,9 @@ import pytest
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-import lh_scoped as SC  # noqa: E402
 import lh_sweep as S  # noqa: E402
 import lh_toy as T  # noqa: E402
 import test_probe_promote as PP  # noqa: E402
-import test_redgate_scoped as RS  # noqa: E402
 import verdict_lab as VL  # noqa: E402
 
 GOLDEN_REL = ".light-harness/sweeps/golden_br1.json"
@@ -40,7 +38,15 @@ def small_sweep_task(base: Path, dest: Path, golden_bytes: int) -> T.Toy:
     gate passed, implementation committed."""
     toy = S.clone(base, "plan", dest)
     VL.set_level(toy.contract, "small")
-    T.edit(toy.contract, "generator: range(50); oracle: 3 * x", "generator: range(50); seed: 1; sample: 50; oracle: 3 * x")
+    T.edit(toy.contract, S.STRATEGY,
+           f"{S.SWEEP_POLICY}\n- AC-1 → tests/test_t.py::test_ac1 (EX-1)\n"
+           f"- BR-1 [sweep] → {S.SWEEP_REL}::test_br1_sweep\n"
+           "  - Generator: range(50), seed: 1, sample: 50\n"
+           "  - Supported inputs: whole numbers 0..49\n"
+           "  - Fallback: reject values outside the supported range\n"
+           "  - Oracle: 3 * x\n"
+           "  - Stage: Build\n"
+           "  - Budget (seconds): 30")
     rc, out = toy.human("approve", "--name", "Human Approver")
     assert rc == 0, out
     toy.ok("set-status", "Build")
@@ -108,10 +114,7 @@ def test_r5_2_readme_says_promote_before_review():
 def test_r5_3_scoped_red_gate_with_sweeps_records_targeted_then_sweep(base, tmp_path):
     """RV-37.25: a task with a sweep in its sweep folder, on a scoped red gate (#31): the red gate records a
     `targeted` suite run, then a `sweep` run."""
-    toy = SC.task(base, "fake-scoped-inv", tmp_path / "t")
-    SC.put(toy, {"tests/test_t.py": RS.FAKE_T, "src/t.py": RS.PY_STUB})
-    T.write(toy.task / ".light-harness" / "sweeps" / "test_br2_sweep.py", RS.SWEEP.lstrip())
-    rc, out = toy.h("redgate")
-    assert rc == 0, out
+    toy = S.clone(base, "build", tmp_path / "t")
+    S.redgate_with_sweep(toy)
     scopes = [r.get("scope") for r in toy.suite_records() if r.get("gate") == "redgate"]
     assert scopes == ["targeted", "sweep"], toy.suite_records()

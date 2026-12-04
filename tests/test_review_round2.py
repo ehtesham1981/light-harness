@@ -71,8 +71,7 @@ def rules_task_to_build(toy: T.Toy, slug: str, from_ref: str | None = None) -> P
     S.fill_plan(toy, contract)
     S.ok_task(toy, slug, "set-status", "Initialize")
     S.fill_explore(contract)
-    S.ok_task(toy, slug, "set-status", "Plan")
-    S.ok_task(toy, slug, "approve", "--name", "Human Approver", human=True)
+    S.seed_legacy_approval(toy, slug)
     S.ok_task(toy, slug, "set-status", "Build")
     T.write(task / ".gitignore", ".env\n")
     return task

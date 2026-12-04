@@ -38,7 +38,8 @@ PART_NAMES = ["tree", "tests", "probes", "config", "version", "approval", "base"
 HEX64 = re.compile(r"[0-9a-f]{64}")
 HEX12 = r"[0-9a-f]{12}"
 CACHED_RE = re.compile(rf"^cached, key ({HEX12}) \(passed (.+)\)$")
-STALE_RE = re.compile(rf"^stale \(changed: ([a-z]+(?:, [a-z]+)*)\), stored key ({HEX12})$")
+STALE_RE = re.compile(rf"^stale \(changed: ([a-z]+(?:, [a-z]+)*)\), stored key ({HEX12})"
+                      r"(?:; environment variables: .+)?$")
 SEP = "|----|----------|--------|------|-------|-------------|------------------|"
 
 IMPL = "def triple(x):\n    return 3 * x\n"
@@ -447,6 +448,22 @@ def test_ac5_status_shows_cache_state(lab):
     assert lab.verify_line() == "no cached pass"
     lab.cache.write_text("[]", encoding="utf-8")
     assert lab.verify_line() == "no cached pass"
+
+
+def test_issue58_status_names_changed_environment(lab):
+    old_value, new_value = "lh58-original-token", "lh58-replacement-token"
+    lab.extra_env = {"LH58_PROJECT_TOKEN": old_value, "LH58_REMOVED": "previous", "NODE_OPTIONS": "--no-warnings"}
+    stored = lab.first_pass()
+    raw = lab.cache.read_text(encoding="utf-8")
+    assert old_value not in raw
+    assert lab.verify_line({"SHLVL": "900", "CLAUDECODE": "another session"}).startswith("cached,")
+
+    lab.extra_env = {"LH58_PROJECT_TOKEN": new_value, "NODE_OPTIONS": "--trace-warnings"}
+    line = lab.verify_line()
+    assert line == (f"stale (changed: env), stored key {stored[:12]}; "
+                    "environment variables: LH58_PROJECT_TOKEN, LH58_REMOVED, NODE_OPTIONS")
+    assert old_value not in line and new_value not in line and "--trace-warnings" not in line
+    assert lab.stored_key() == stored
 
 
 # --- AC-6 -------------------------------------------------------------------------------------------

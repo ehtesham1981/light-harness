@@ -34,6 +34,7 @@ import datetime as dt
 import fnmatch
 import functools
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -464,9 +465,10 @@ def snap_of(state_sha: str) -> str:
     return git("rev-parse", f"{state_sha}^2").strip()
 
 
-def record(msg: str, extra: dict | None = None, slug: str | None = None) -> str:
+def record(msg: str, extra: dict | None = None, slug: str | None = None, *, before_publish=None) -> str:
     """Append a harness event to the task's audit trail. The commit's tree holds the contract,
-    the config and any gate records; its parents are the previous event and a code snapshot."""
+    the config and any gate records; its parents are the previous event and a code snapshot.
+    Supplied blobs replace live reads. A pre-publication check may reject the event before the ref moves."""
     ref = state_ref(slug)
     prev = ref_sha(ref)
     if not prev:
@@ -479,10 +481,11 @@ def record(msg: str, extra: dict | None = None, slug: str | None = None) -> str:
                 meta, _, name = e.partition("\t")
                 name = name.rstrip("\r\n")  # entries written by 1.4.0 on Windows end in "\r"
                 entries[name] = meta.split()[2]
-    files = {"contract.md": CONTRACT.read_text(encoding=UTF8)}
-    if CONFIG.exists():
+    files = dict(extra or {})
+    if "contract.md" not in files:
+        files["contract.md"] = CONTRACT.read_text(encoding=UTF8)
+    if "config.json" not in files and CONFIG.exists():
         files["config.json"] = CONFIG.read_text(encoding=UTF8)
-    files.update(extra or {})
     for name, content in files.items():
         if content is None:
             entries.pop(name, None)
@@ -490,6 +493,8 @@ def record(msg: str, extra: dict | None = None, slug: str | None = None) -> str:
             entries[name] = git("hash-object", "-w", "--stdin", input=content).strip()
     tree = git("mktree", input="".join(f"100644 blob {b}\t{n}\n" for n, b in sorted(entries.items()))).strip()
     sha = git(*ident(), "commit-tree", tree, "-p", prev or prev_new, "-p", snapshot(), "-m", msg).strip()
+    if before_publish is not None:
+        before_publish()
     git("update-ref", "-m", msg, ref, sha, prev or "0" * 40)
     return sha
 
@@ -2972,7 +2977,8 @@ def check_init(text: str) -> list[str]:
     return p
 
 
-def check_plan(text: str) -> list[str]:
+def check_plan(text: str, *, cfg: dict | None = None) -> list[str]:
+    """Validate a plan with the supplied effective config, or load the live config by default."""
     p = check_init(text)
     if not table_rows("risks", text):
         p.append("§7.2 has no risks (if truly none, add a row saying so and why)")
@@ -2988,8 +2994,9 @@ def check_plan(text: str) -> list[str]:
     if missing:
         p.append(f"ACs not covered by §8.3 steps / §8.4 test strategy: {', '.join(missing)}")
     try:
-        _cfg = load_config()
-        cmd_files_problem = test_cmd_files_problem(_cfg) or test_file_globs_problem(_cfg)
+        if cfg is None:
+            cfg = load_config()
+        cmd_files_problem = test_cmd_files_problem(cfg) or test_file_globs_problem(cfg)
     except (OSError, ValueError, TypeError, AttributeError):  # an unreadable config fails elsewhere, as before
         cmd_files_problem = None
     if cmd_files_problem:
@@ -3597,6 +3604,14 @@ def scripts_hash() -> str:
     return h.hexdigest()
 
 
+def _reuse_env() -> dict[str, str]:
+    return {k: v for k, v in clean_env().items() if k.upper() not in VOLATILE_ENV}
+
+
+def _reuse_part_hash(value) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode(UTF8)).hexdigest()
+
+
 def reuse_parts(cfg: dict, saved: list[dict], rg_state: str, appr_state: str) -> dict:
     """Everything a suite or probe run's outcome depends on that the harness can see, one hash per part,
     in the order `status` names changed parts: the code (tracked and untracked files as in the working
@@ -3605,7 +3620,6 @@ def reuse_parts(cfg: dict, saved: list[dict], rg_state: str, appr_state: str) ->
     the environment the suite and probes run with (a pass under a PYTHONPATH shim isn't reused by a run
     without it). Only the hashes are kept, never the values (the environment may hold secrets)."""
     base = task_base_row()
-    env = {k: v for k, v in clean_env().items() if k.upper() not in VOLATILE_ENV}
     values = {
         "tree": [worktree_tree(), raw_tree(ROOT), ignored_names(cfg)],
         "tests": rg_state,
@@ -3617,9 +3631,9 @@ def reuse_parts(cfg: dict, saved: list[dict], rg_state: str, appr_state: str) ->
         "approval": appr_state,
         "base": snap_of(base[1]) if base else "",
         "python": sys.executable,
-        "env": env,
+        "env": _reuse_env(),
     }
-    return {k: hashlib.sha256(json.dumps(v, sort_keys=True).encode(UTF8)).hexdigest() for k, v in values.items()}
+    return {k: _reuse_part_hash(v) for k, v in values.items()}
 
 
 def reuse_key(cfg: dict, saved: list[dict], rg_state: str, appr_state: str) -> str:
@@ -3651,16 +3665,131 @@ def stored_reuse():
     return c
 
 
-def load_reuse(key: str):
-    """The reuse decision: the stored entry if it is a pass stored under exactly this key, else None."""
-    c = stored_reuse()
-    if c is None or c.get("key") != key or c.get("result") != "pass":
+_READ_REUSE_ENTRY = object()
+
+
+def load_reuse(key: str, *, entry=_READ_REUSE_ENTRY):
+    """Return a passing entry with this key. An explicit entry is a snapshot from stored_reuse()."""
+    if entry is _READ_REUSE_ENTRY:
+        entry = stored_reuse()
+    if entry is None or entry.get("key") != key or entry.get("result") != "pass":
         return None
-    return c
+    return entry
 
 
 def drop_reuse():
     reuse_file().unlink(missing_ok=True)
+
+
+_ENV_DIAGNOSTICS = "env_fingerprints"
+_ENV_KEY = "verify-env-hmac.key"
+_ENV_KEY_BYTES = 32
+_DIAGNOSTIC_HASH = re.compile(r"[0-9a-f]{64}")
+_PRINTABLE_ENV_NAME = re.compile(r"[\w.()%+-]+")
+
+
+def _win_private_env_key(path: Path) -> bool:
+    """Check that this user owns the saved key and its private DACL is intact."""
+    import ctypes
+    from ctypes import wintypes
+
+    expected = _private_sd()
+    if expected is None:
+        return False
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    get_security = adv.GetFileSecurityW
+    get_security.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+                             ctypes.POINTER(wintypes.DWORD)]
+    to_sddl = adv.ConvertSecurityDescriptorToStringSecurityDescriptorW
+    to_sddl.argtypes = [ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(wintypes.LPWSTR),
+                        ctypes.c_void_p]
+    kernel.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel.LocalFree.restype = ctypes.c_void_p
+    owner, dacl = 0x1, 0x4
+    size = wintypes.DWORD()
+    get_security(_ext(path), owner | dacl, None, 0, ctypes.byref(size))
+    if not size.value:
+        return False
+    actual = ctypes.create_string_buffer(size.value)
+    if not get_security(_ext(path), owner | dacl, actual, size.value, ctypes.byref(size)):
+        return False
+
+    def sddl(descriptor, info):
+        result = wintypes.LPWSTR()
+        if not to_sddl(descriptor, 1, info, ctypes.byref(result), None):
+            return None
+        try:
+            # Inheritance flags on the DACL's allowed entries have no effect on a regular file.
+            return result.value.replace(";OICI;", ";;")
+        finally:
+            kernel.LocalFree(result)
+
+    policy = sddl(expected, dacl)
+    if policy is None or sddl(actual, dacl) != policy:
+        return False
+    # The first ACE in _private_sd() is for the current user, before SYSTEM and Administrators.
+    user_sid = policy.partition(";;;")[2].partition(")")[0]
+    return bool(user_sid) and sddl(actual, owner) == f"O:{user_sid}"
+
+
+def _verify_env_key(state: Path, *, create: bool = False) -> bytes | None:
+    """Use an owner-only local key. Inaccessible, damaged or insecure storage disables details."""
+    try:
+        parent = state.lstat()
+        if _is_link_stat(parent) or not stat.S_ISDIR(parent.st_mode):
+            return None
+        path = state / _ENV_KEY
+        if create and not os.path.lexists(path):
+            tmp = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+            key = secrets.token_bytes(_ENV_KEY_BYTES)
+            if os.name == "nt":
+                if _private_sd() is None:
+                    return None
+                _write_private_file(tmp, key)
+            else:
+                _write_new_file(tmp, key, 0o600)
+            try:
+                # Publish a complete key without replacing a concurrent writer's key.
+                with contextlib.suppress(FileExistsError):
+                    os.link(tmp, path)
+            finally:
+                tmp.unlink()
+        st = path.lstat()
+        if _is_link_stat(st) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            return None
+        if os.name == "nt":
+            if not _win_private_env_key(path):
+                return None
+        elif st.st_uid != os.geteuid() or st.st_mode & 0o077:
+            return None
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        # A path replaced with a FIFO after lstat must not hang this optional diagnostic.
+        flags |= getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(path, flags), "rb") as stream:
+            if not os.path.samestat(st, os.fstat(stream.fileno())):
+                return None
+            key = stream.read(_ENV_KEY_BYTES + 1)
+        return key if len(key) == _ENV_KEY_BYTES else None
+    except (OSError, ValueError):
+        return None
+
+
+def _env_hmac(secret: bytes, purpose: bytes, value) -> str:
+    payload = json.dumps(value, sort_keys=True).encode(UTF8)
+    return hmac.digest(secret, purpose + b"\0" + payload, "sha256").hex()
+
+
+def _env_fingerprints(env: dict[str, str], secret: bytes) -> dict[str, str]:
+    return {name: _env_hmac(secret, b"variable", [name, value]) for name, value in env.items()}
+
+
+def _stored_env_fingerprints(state: Path, env_hash: str | None) -> dict | None:
+    env = _reuse_env()
+    if _reuse_part_hash(env) != env_hash or (secret := _verify_env_key(state, create=True)) is None:
+        return None
+    hashes = _env_fingerprints(env, secret)
+    return {"hashes": hashes, "tag": _env_hmac(secret, b"snapshot-v1", [env_hash, hashes])}
 
 
 def store_reuse(key: str, out: str, results: dict, sweep_results: dict | None = None):
@@ -3672,8 +3801,52 @@ def store_reuse(key: str, out: str, results: dict, sweep_results: dict | None = 
              "label": now(), "out": tail(out, 40), "results": results}
     if sweep_results is not None:
         entry["sweep_results"] = sweep_results
+    env = _stored_env_fingerprints(f.parent, entry["parts"].get("env"))
+    if env is not None:
+        entry[_ENV_DIAGNOSTICS] = env
     tmp.write_text(json.dumps(entry), encoding=UTF8)
     os.replace(tmp, f)
+
+
+def _changed_env_names(env_hash: str, old_env_hash, metadata) -> list[str] | None:
+    if not isinstance(metadata, dict) or not isinstance(old_env_hash, str) \
+            or not _DIAGNOSTIC_HASH.fullmatch(old_env_hash):
+        return None
+    hashes, tag = metadata.get("hashes"), metadata.get("tag")
+    if not isinstance(hashes, dict) or not isinstance(tag, str) or not _DIAGNOSTIC_HASH.fullmatch(tag) \
+            or not all(isinstance(name, str) and isinstance(value, str) and _DIAGNOSTIC_HASH.fullmatch(value)
+                       for name, value in hashes.items()):
+        return None
+    env = _reuse_env()
+    if _reuse_part_hash(env) != env_hash:
+        return None
+    try:
+        common = quiet_common()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    secret = _verify_env_key(common / STATE) if common is not None else None
+    if secret is None:
+        return None
+    if not hmac.compare_digest(tag, _env_hmac(secret, b"snapshot-v1", [old_env_hash, hashes])):
+        return None
+    current = _env_fingerprints(env, secret)
+    changed = sorted(name for name in hashes.keys() | current.keys() if hashes.get(name) != current.get(name))
+    return changed if changed and all(_PRINTABLE_ENV_NAME.fullmatch(name) for name in changed) else None
+
+
+def reuse_miss_details(key: str, entry: dict | None) -> tuple[list[str], list[str] | None]:
+    """Explain a key mismatch against one pre-run cache snapshot, without changing reuse eligibility."""
+    if not entry or entry.get("result") != "pass":
+        return [], None
+    old_parts = entry.get("parts")
+    current = LAST_REUSE_PARTS.get(key, {})
+    if not isinstance(old_parts, dict) or not old_parts:
+        return [], None
+    parts = [part for part in current if old_parts.get(part) != current[part]]
+    names = None
+    if "env" in parts:
+        names = _changed_env_names(current["env"], old_parts.get("env"), entry.get(_ENV_DIAGNOSTICS))
+    return parts, names
 
 
 def reuse_report(cfg: dict) -> str:
@@ -3685,22 +3858,21 @@ def reuse_report(cfg: dict) -> str:
         return "no cached pass"
     appr = latest("harness: plan-approved")
     key = reuse_key(cfg, probes(), rg_state, appr[1] if appr else "")
-    hit = load_reuse(key)
+    hit = load_reuse(key, entry=entry)
     if hit:
         return f"cached, key {key[:SHORT_KEY]} (passed {hit.get('label', '?')})"
-    old = entry.get("parts") if isinstance(entry.get("parts"), dict) else {}
-    now_parts = LAST_REUSE_PARTS.get(key, {})
-    changed = [p for p in now_parts if old and old.get(p) != now_parts[p]]
-    return f"stale (changed: {', '.join(changed) or 'unknown'}), stored key {entry['key'][:SHORT_KEY]}"
+    changed, names = reuse_miss_details(key, entry)
+    details = f"stale (changed: {', '.join(changed) or 'unknown'}), stored key {entry['key'][:SHORT_KEY]}"
+    return details + (f"; environment variables: {', '.join(names)}" if names else "")
 
 
-def verify_reuse_decision(key: str, fresh: bool) -> tuple[str, dict | None]:
+def verify_reuse_decision(key: str, fresh: bool, *, entry=_READ_REUSE_ENTRY) -> tuple[str, dict | None]:
     """The single point where verify decides to reuse a stored passing run. Returns ("bypass", None)
     when fresh; else ("hit", entry) if a stored run is reusable, ("miss", None) otherwise. Whatever rule
     decides reuse (today load_reuse), its outcome comes through here, so `metrics` sees every decision."""
     if fresh:
         return "bypass", None
-    entry = load_reuse(key)
+    entry = load_reuse(key) if entry is _READ_REUSE_ENTRY else load_reuse(key, entry=entry)
     return ("hit", entry) if entry else ("miss", None)
 
 
