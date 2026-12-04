@@ -4102,6 +4102,7 @@ def verify_reuse_decision(key: str, fresh: bool, *, entry=_READ_REUSE_ENTRY) -> 
 
 VERIFY_ANCHOR = "verify-pass.json"   # file in the audit-trail commit tree that anchors a stored pass
 LAST_VERIFY: dict = {}               # filled by verify(): {"cache", "key", "label"} of its reuse decision
+LAST_REUSE_FAILURE: str | None = None  # reason the most recent anchored_hit() could not reuse a pass
 
 
 def reuse_digest(entry: dict) -> str:
@@ -4182,15 +4183,35 @@ def reuse_checks_sweeps(entry: dict | None, rg_state, *, stage: str = "Review") 
 def anchored_hit():
     """The stored verify pass that `verdict pass` would reuse now (same key, anchored in the audit trail), or
     None. Runs nothing."""
+    global LAST_REUSE_FAILURE
+    LAST_REUSE_FAILURE = None
     try:
         rg_ok, _, rg_state = redgate_state()
         if not rg_ok:
+            LAST_REUSE_FAILURE = "no prior passing run"
             return None
         appr = latest("harness: plan-approved")
-        _, entry = verify_reuse_decision(reuse_key(load_config(), probes(), rg_state, appr[1] if appr else ""), False)
-        entry = reuse_checks_sweeps(entry, rg_state)
-        return entry if entry and reuse_anchored(entry) else None
+        key = reuse_key(load_config(), probes(), rg_state, appr[1] if appr else "")
+        snapshot = stored_reuse()
+        _, entry = verify_reuse_decision(key, False, entry=snapshot)
+        if not entry:
+            if snapshot and snapshot.get("result") == "pass":
+                changed, names = reuse_miss_details(key, snapshot)
+                LAST_REUSE_FAILURE = f"stale (changed: {', '.join(changed) or 'unknown'})"
+                if names:
+                    LAST_REUSE_FAILURE += f"; environment variables: {', '.join(names)}"
+            else:
+                LAST_REUSE_FAILURE = "no prior passing run"
+            return None
+        if reuse_checks_sweeps(entry, rg_state, stage="Review") is None:
+            LAST_REUSE_FAILURE = "missing sweep evidence"
+            return None
+        if not reuse_anchored(entry):
+            LAST_REUSE_FAILURE = "anchor rejected"
+            return None
+        return entry
     except (Exception, SystemExit):  # noqa: BLE001 - no reusable pass
+        LAST_REUSE_FAILURE = "reuse evidence unavailable"
         return None
 
 
@@ -4290,13 +4311,25 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
         #    suite and the probes on exactly this code is reused for a while (see reuse_key).
         saved = probes()
         key = reuse_key(cfg, saved, rg_state, appr[1] if appr else "")
-        cache, hit = verify_reuse_decision(key, fresh)
+        reuse_snapshot = None if fresh else stored_reuse()
+        cache, hit = verify_reuse_decision(key, fresh, entry=reuse_snapshot)
+        reuse_reason = "fresh bypass" if cache == "bypass" else None
+        if cache == "miss":
+            if reuse_snapshot and reuse_snapshot.get("result") == "pass":
+                changed, names = reuse_miss_details(key, reuse_snapshot)
+                reuse_reason = f"stale (changed: {', '.join(changed) or 'unknown'})"
+                if names:
+                    reuse_reason += f"; environment variables: {', '.join(names)}"
+            else:
+                reuse_reason = "no prior passing run"
         # Completing Review evidence writes a new anchor. Only extend suite and probe evidence that
         # already had a trusted anchor, or run those checks again before anchoring the combined pass.
         if hit and (require_anchor or (schedule and stage == "Review")) and not reuse_anchored(hit):
             cache, hit = "miss", None
+            reuse_reason = "anchor rejected"
         if hit and not reuse_checks_sweeps(hit, rg_state, stage="Build"):
             cache, hit = "miss", None  # stored before sweep results were kept: they can't be checked, so run
+            reuse_reason = "missing sweep evidence"
         if hit and _SWEEP_POLICY in block("test-strategy", text) and in_suite_rules(text):
             # The cache stores JUnit identities, not its optional `file` attributes. Reuse only when each
             # planned in-suite result's classname still identifies its source; otherwise run the suite again.
@@ -4305,7 +4338,11 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
                             for f in task_test_files(cfg) if (ROOT / f).is_file()}
             if _in_suite_result_problems(text, task_sources, hit.get("results") or {}):
                 cache, hit = "miss", None
-        LAST_VERIFY.update(cache=cache, key=key, label=hit.get("label", "?") if hit else None)
+                reuse_reason = "missing or stale in-suite evidence"
+        if reuse_reason:
+            print(f"Verification reuse: {reuse_reason}", flush=True)
+        LAST_VERIFY.update(cache=cache, key=key, label=hit.get("label", "?") if hit else None,
+                           reason=reuse_reason)
         gate = "review" if stage == "Review" else "verify"
         reused, sweep_rc, leaked, sresults = "", 0, [], {}
         ran_sweep = False
@@ -5065,7 +5102,10 @@ def cmd_status(args):
         return
     text = contract()
     st = get_status(text)
-    ok, msg, _ = approval_state(text)
+    try:
+        ok, msg, _ = approval_state(text, check_config=st == "Plan")
+    except Exception as e:  # noqa: BLE001 - status should explain unavailable approval state, not crash
+        ok, msg = False, f"approval state unavailable ({type(e).__name__}); re-approval required"
     rg_ok, rg_msg, _ = redgate_state()
     nxt = {"Draft": "/task-init", "Initialize": "/task-plan",
            "Plan": "human approval, then /task-implement" if not ok else "/task-implement",
@@ -5947,9 +5987,7 @@ def cmd_verdict(args):
         # tree, or is refused, so nothing heavy runs after the review. `--fresh` is the explicit opt-in to
         # running the suite here.
         if not args.fresh and anchored_hit() is None:
-            why = reuse_report(load_config())
-            if why.startswith("cached"):
-                why = "the stored pass isn't anchored in the audit trail"
+            why = LAST_REUSE_FAILURE or reuse_report(load_config())
             die("PASS refused: there is no passing `light-harness verify` on exactly this tree and configuration "
                 f"({why}), so the review didn't see what would be passed. Nothing was run. Re-run "
                 "`light-harness verify`, have the reviewer review again, then record the verdict "

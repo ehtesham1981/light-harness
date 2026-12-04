@@ -94,7 +94,8 @@ def test_issue60_runs_sweeps_at_their_planned_stage_and_reuses_evidence(base, tm
     toy.ok("set-status", "Review")
     assert S.sweep_runs(toy) == 1
     rc, out = toy.h("verdict", "pass")
-    assert rc == 1 and "no passing" in out and S.sweep_runs(toy) == 1, out
+    assert rc == 1 and "no passing" in out and "missing sweep evidence" in out \
+        and S.sweep_runs(toy) == 1, out
 
     out = toy.ok("verify")
     assert "test suite passed" in out and "cached, key" in out, out

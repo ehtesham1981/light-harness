@@ -421,10 +421,13 @@ def test_ac5_hook_matches_load_reuse_on_stored_files(monkeypatch, tmp_path, case
 
 
 def test_ac5_single_hook():
-    """AC-5 BR-4: verify() decides reuse only through verify_reuse_decision (once), never load_reuse."""
+    """AC-5 BR-4: verify() reads one cache snapshot, decides once with it, and diagnoses before running."""
     tree = _fn_tree(harness.verify)
     calls = _calls(tree, "verify_reuse_decision")
-    assert [ast.unparse(c) for c in calls] == ["verify_reuse_decision(key, fresh)"]
+    assert [ast.unparse(c) for c in calls] == ["verify_reuse_decision(key, fresh, entry=reuse_snapshot)"]
+    assert len(_calls(tree, "stored_reuse")) == 1
+    assert len(_calls(tree, "reuse_miss_details")) == 1
+    assert _calls(tree, "reuse_miss_details")[0].lineno < _calls(tree, "run_tests")[0].lineno
     assert _calls(tree, "load_reuse") == []
     # Compare the targets' structure, not unparse() text: Python 3.9 writes a tuple target as "(cache, hit)".
     assigns = [n for n in ast.walk(tree) if isinstance(n, ast.Assign) and n.value is calls[0]]

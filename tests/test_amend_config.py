@@ -554,6 +554,9 @@ def test_approval_snapshots_prompt_inputs_and_requires_reapproval_on_config_drif
     assert recorded == config
 
     lab.change_cfg(probe_timeout=123)
+    status = lab.status_out()
+    assert re.search(r"^Approval:.*config\.json changed after the plan was approved", status, re.M), status
+    assert re.search(r"^Next:.*human approval", status, re.M), status
     before_contract = lab.text()
     rc, out = lab.drive("set-status", "Build")
     assert_refused(lab, rc, out, sha, before_contract, CHANGED_MSG, "approve")

@@ -464,6 +464,12 @@ def test_issue58_status_names_changed_environment(lab):
                     "environment variables: LH58_PROJECT_TOKEN, LH58_REMOVED, NODE_OPTIONS")
     assert old_value not in line and new_value not in line and "--trace-warnings" not in line
     assert lab.stored_key() == stored
+    rc, out, ran = lab.verify()
+    assert rc == 0 and ran == 1, out
+    assert ("Verification reuse: stale (changed: env); environment variables: "
+            "LH58_PROJECT_TOKEN, LH58_REMOVED, NODE_OPTIONS") in out, out
+    assert out.index("Verification reuse:") < out.index("**Result:"), out
+    assert all(value not in out for value in (old_value, new_value, "--trace-warnings")), out
 
 
 # --- AC-6 -------------------------------------------------------------------------------------------
