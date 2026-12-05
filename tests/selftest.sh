@@ -214,7 +214,7 @@ ok  $H verify $X
 ok  $H set-status Review $X
 edit "$C" "|----|----------|--------|------|-------|-------------|------------------|
 " "|----|----------|--------|------|-------|-------------|------------------|
-| RV-1 | Medium | Open | src | missing mitigation: R-1 | R-1 mitigation missing; Direction: wrong result | R-1 |
+| RV-1 | Medium | Open | src | missing mitigation: R-1 | R-1 mitigation missing; Scope: supported; Impact: contract violation; Direction: wrong result | Plan |
 " "- [ ] AC-1" "- [x] AC-1
 - [x] AC-2"
 nok $H verdict pass $X                           # open Medium blocks
@@ -574,7 +574,7 @@ ok  $H set-status Review --task epsilon
 check '[ "$(hook "$N" "$(file_json Edit "$N" "$T/epsilon/.claude/agents/helper.md")")" = 2 ]' "guard allowed an agent edit during Review"
 edit "$K" "|----|----------|--------|------|-------|-------------|------------------|
 " "|----|----------|--------|------|-------|-------------|------------------|
-| RV-1 | Medium | Open | src | - | needs a fix; Direction: wrong result | R-1 |
+| RV-1 | Medium | Open | src | - | needs a fix; Scope: supported; Impact: contract violation; Direction: wrong result | Plan |
 "
 ok  $H verdict fail --task epsilon
 check '[ "$(hook "$N" "$(file_json Edit "$N" "$T/epsilon/.claude/agents/helper.md")")" = 0 ]' "guard blocked a listed agent edit in Rework"
@@ -588,6 +588,7 @@ c = """<!-- harness:plan -->
 <!-- harness:rules -->
 - BR-1: plain rule, every input keeps its outcome
 - BR-2 [Preservation]: keeps outcomes
+  - Otherwise: keep the base result when the input cannot be classified
   - Input space: a × b
   - Oracle: base commit
   - Unacceptable failure direction: allowed now, blocked before
@@ -630,7 +631,7 @@ assert H.class_name("") == "" and H.class_name("-") == ""
 issues = """<!-- harness:issues -->
 | ID | Severity | Status | Area | Class | Description | Ref |
 |----|----------|--------|------|-------|-------------|-----|
-| RV-1 | High | Open | guard | Blocked before, allowed now: prefixes × cp | `command cp L /tmp/b` and `exec cp L /tmp/b`; Direction: wrong result | BR-2 |
+| RV-1 | High | Open | guard | Blocked before, allowed now: prefixes × cp | `command cp L /tmp/b` and `exec cp L /tmp/b`; Scope: supported; Impact: regression; Direction: wrong result | BR-2 |
 <!-- /harness:issues -->"""
 rows = H.issue_rows(issues)
 assert rows[0]["id"] == "RV-1" and rows[0]["class"].startswith("Blocked before") and rows[0]["status"] == "Open", rows
@@ -775,6 +776,7 @@ edit "$K" "<one or two sentences: what outcome, for whom>" "Let read-only comman
 - AC-2: Given any other command, then the guard gives the outcome it gave at the base commit (BR-2)" \
   "- BR-1: <rule, stated precisely enough to test>" "- BR-1: a grep of the log and a cp from the log are allowed
 - BR-2 [Preservation]: every other command keeps the outcome the guard gave it at the base commit
+  - Otherwise: keep the base behavior if the parser cannot classify safely
   - Input space: prefixes × command words × targets × separators
   - Unacceptable failure: allowed now but blocked before is never acceptable
   - Allowed changes: EX-1, EX-2"
@@ -943,7 +945,7 @@ EOF
 SEP="|----|----------|--------|------|-------|-------------|------------------|"
 edit "$K" "$SEP
 " "$SEP
-| RV-1 | High | Open | src/guard.py | Blocked before, allowed now: prefixes × cp from the log | \`command cp logs/app.log /tmp/b\` is allowed; the base blocked it; Direction: wrong result | BR-2 |
+| RV-1 | High | Open | src/guard.py | Blocked before, allowed now: prefixes × cp from the log | \`command cp logs/app.log /tmp/b\` is allowed; the base blocked it; Scope: supported; Impact: regression; Direction: wrong result | BR-2 |
 "
 nok $H probe add "$W/probe_rv1.py" --issue RV-9 $X       # no such issue
 nok $H probe add "$W/nosuch.py" --issue RV-1 $X
@@ -1007,7 +1009,7 @@ edit "$K" "| RV-1 | High | Open" "| RV-1 | High | Fixed"
 ok  $H set-status Review $X
 edit "$K" "| RV-1 | High | Fixed" "| RV-1 | High | Resolved" "$SEP
 " "$SEP
-| RV-2 | Medium | Open | src/guard.py | blocked before, allowed now: quoting | a quoted log path; Direction: wrong result | BR-2 |
+| RV-2 | Medium | Open | src/guard.py | blocked before, allowed now: quoting | a quoted log path; Scope: supported; Impact: regression; Direction: wrong result | BR-2 |
 "
 ok  $H verdict fail $X
 ok  $H set-status Build $X
@@ -1193,10 +1195,10 @@ check 'newsuite "$s" "[(e[\"gate\"],e.get(\"cache\"),e[\"duration_s\"]) for e in
 SEP="|----|----------|--------|------|-------|-------------|------------------|"
 edit "$K" "$SEP
 " "$SEP
-| RV-1 | Low | Open | src | timing: x | probe a | AC-1 |
-| RV-2 | Low | Open | src | timing: y | probe b | AC-1 |
-| RV-3 | Low | Open | src | timing: z | probe c | AC-1 |
-| RV-4 | Low | Open | src | timing: w | probe d | AC-1 |
+| RV-1 | Low | Open | src | timing: x | probe a; Scope: outside; Impact: benign; Direction: more work | AC-1 |
+| RV-2 | Low | Open | src | timing: y | probe b; Scope: outside; Impact: benign; Direction: more work | AC-1 |
+| RV-3 | Low | Open | src | timing: z | probe c; Scope: outside; Impact: benign; Direction: more work | AC-1 |
+| RV-4 | Low | Open | src | timing: w | probe d; Scope: outside; Impact: benign; Direction: more work | AC-1 |
 "
 cat > "$W/pr.py" <<'EOF'
 import os, sys, time
