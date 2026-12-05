@@ -1024,7 +1024,7 @@ check 'evq "any(e.get(\"command\")==\"verdict\" and e.get(\"same_class_reopened\
 nok $H probe drop RV-1.1 --name X --reason y $X </dev/null      # human only
 check 'human "$H probe drop RV-1.1 --name \"Human Approver\" --reason \"checked by hand\" $X" "" && ! $H probe list $X | grep -q "RV-1.1" && $H log guardfix | grep -q "probe-dropped"' "a human couldn't drop a probe"
 
-check '$H status $X | grep -q "^Sweeps: .*BR-2 \[Preservation\].*sweepers run one at a time"' "status doesn't list the rules to sweep, or still offers sweepers at once (#37)"
+check '! $H status $X | grep -q "^Sweeps:"' "status listed an in-suite sweep as an independent sweeper obligation (#60)"
 
 echo "A faster review: reused verify runs, parallel probes, baseline --out, sweeper (1.8.0)"
 check '[ "$($H version)" = 2.2.1 ] && grep -q "\"version\": \"2.2.1\"" "$PLUGIN/.claude-plugin/plugin.json" && grep -q "^version: 2.2.1" "$REPO/CITATION.cff"' "version is not 2.2.1 everywhere"
@@ -1044,7 +1044,7 @@ AG="$PLUGIN/agents"; SK="$PLUGIN/skills"
 check '[ -f "$AG/sweeper.md" ] && grep -q "^name: sweeper" "$AG/sweeper.md" && grep -q "^tools: .*Bash" "$AG/sweeper.md" && ! grep -q "^tools: .*Edit" "$AG/sweeper.md"' "sweeper agent missing, or it can edit files in place"
 check 'grep -q "baseline --out" "$AG/sweeper.md" && grep -qi "never.*contract" "$AG/sweeper.md" && grep -q "verify" "$AG/sweeper.md"' "sweeper agent lacks baseline --out or its limits"
 check '! grep -q "Re-run \`light-harness probe run" "$AG/reviewer.md" && ! grep -q "probe run --task <name>\` (the reviewer" "$SK/task-implement/SKILL.md"' "a duplicate probe run is still in the reviewer or implement instructions"
-check 'grep -q "light-harness:sweeper" "$SK/task-review/SKILL.md" && grep -q "parallel" "$SK/task-review/SKILL.md" && grep -q "SendMessage" "$SK/task-review/SKILL.md"' "task-review doesn't fan out to sweepers"
+check 'grep -q "light-harness:sweeper" "$SK/task-review/SKILL.md" && grep -q "one after another" "$SK/task-review/SKILL.md" && grep -q "SendMessage" "$SK/task-review/SKILL.md" && grep -q "start only the reviewer" "$SK/task-review/SKILL.md"' "task-review sweep obligations aren't conditional or serialized"
 check 'grep -qi "review-requested" "$AG/reviewer.md" && grep -qi "round 2" "$AG/reviewer.md"' "reviewer lacks the delta re-review"
 check 'grep -q "60 s" "$AG/sweeper.md" && grep -q "30 s" "$AG/reviewer.md" && grep -q "mkdtemp" "$AG/reviewer.md" && grep -q "mkdtemp" "$AG/sweeper.md"' "sweep/probe budgets or the temp-file rule missing"
 check 'grep -q "last \`verdict\` event" "$AG/reviewer.md" && grep -q "last \`verdict\` event" "$SK/task-review/SKILL.md" && grep -q "Base files" "$AG/sweeper.md" && grep -qi "small fresh sample" "$AG/reviewer.md"' "re-review anchor, base files or the reviewer's check of sweep reports missing"
