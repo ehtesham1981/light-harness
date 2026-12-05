@@ -78,6 +78,15 @@ def _without_issue31_changes(rec: dict) -> dict:
     return dict(rec, blocks=blocks)
 
 
+def _without_issue58_diagnostic(rec: dict) -> dict:
+    """Remove the explicit cache-miss reason added after the base preservation snapshot."""
+    strip_reason = lambda text: re.sub(r"(?m)^Verification reuse: [^\n]*\n", "", text)
+    blocks = {k: strip_reason(v)
+              if isinstance(v, str) else v for k, v in rec["blocks"].items()}
+    out = strip_reason(rec["out"])
+    return dict(rec, out=out, blocks=blocks)
+
+
 @pytest.mark.sweep  # slow: runs with `pytest -m sweep` (README, Contributing)
 def test_br7_run_tests_sweep(tmp_path):
     """AC-4 EX-4 BR-7 [sweep]: run_tests level, full cross product of 13 test_cmd shapes (pytest, node --test,
@@ -128,6 +137,7 @@ def test_br7_gates_sweep(tmp_path, tmp_path_factory):
         if k.startswith("verdict pass |"):
             a = _without_issue39_changes(a)
         a = _without_issue31_changes(a)
+        a = _without_issue58_diagnostic(a)
         if a != b:
             diffs.append(f"{k}: {_first_diff(a, b)}")
     print(f"BR-7 gates sweep: {len(diffs)} of {len(keys)} gate runs differ from the base harness")

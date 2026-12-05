@@ -293,7 +293,9 @@ def _build(root: Path, sandbox: Path) -> dict:
     lab.code(T.IMPL)
     lab.git("add", "-A")
     lab.git("commit", "-qm", "triple")
-    rows = "".join(f"| RV-{i} | Low | Open | src | timing: c{i} | probe {i} | AC-1 |\n" for i in (1, 2, 3))
+    rows = "".join(
+        f"| RV-{i} | Low | Open | src | timing: c{i} | probe {i}; Scope: outside; Impact: benign; "
+        f"Direction: more work | AC-1 |\n" for i in (1, 2, 3))
     T.edit(lab.contract, T.SEP + "\n", T.SEP + "\n" + rows)
     snap("green")
     return snaps

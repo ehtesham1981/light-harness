@@ -26,8 +26,9 @@ For rules on the `Sweeps:` line of `light-harness status`, the review skill pres
 
 **Frozen generator.** In round 1, copy each sweeper's generator (its dimensions and values, and its seed) from its report into §11.3, one line per rule: `Frozen generator BR-n: <dimensions and values>; seed <n>`. From round 2, sweepers re-run that frozen generator plus dimensions for the code the rework changed; don't replace it. Only the human widens a frozen generator, by editing that line.
 
-**New dimensions.** In round 2, a difference a sweeper finds on a new dimension is an ordinary issue (Medium or above blocks). From round 3, a new dimension a sweeper suggests is logged as a Follow-up issue (see "Round budget" below), not a blocking difference, unless the human has widened the frozen generator to include it.
-- If a rule on `Sweeps:` needs legacy sweep coverage and its sweeper did not finish, cover that rule yourself (step 4).
+**Findings on new dimensions.** Apply the approved §2 scope and fallback to each finding. Generator coverage is evidence.
+- For an approved sweep obligation, retain the frozen generator and cover it if the assigned sweeper could not. Do not create a sweep obligation for ordinary rules.
+- A finding on a new dimension outside the approved scope is a candidate Follow-up from round 3 only when it is Low and benign, the fallback outcome is recorded, and it is not a regression. The human must accept the specific finding before PASS.
 
 Until the reports arrive, do every other step. Don't sweep the rules a sweeper is covering. If you've done everything else and the reports haven't arrived, return your interim findings and "waiting for sweep reports", with no verdict and no final §11.3.
 
@@ -75,7 +76,7 @@ Add one row per issue: `| RV-n | Severity | Open | Area | Class | Description (w
 
 On a re-review, re-check every existing issue: set it to **Resolved** only after verifying it. Reopen it (set back to **Open**) if the "fix" doesn't hold. Never delete rows. Re-check the defect class with representative cases and the saved probes in `verify`. Apply any approved sweep obligation for that rule.
 
-**Round budget.** From round 3, you may set a Critical, High or Medium issue to **Follow-up** when it is neither a regression (it passed in an earlier round, or new code crashes) nor a failure inside the input space of the sweep approved with the plan. Say which in the description (e.g. "Follow-up: not a regression, and outside BR-4's approved generator: a new dimension, unicode separators"). A Follow-up doesn't block a pass; on a pass the verdict lists it with a ready-to-paste `gh issue create` command for the human (the harness never calls GitHub). In rounds 1 and 2, `verdict` refuses any Follow-up status. Never use Follow-up for a regression or for a failure the approved sweep covers: those stay Open and block.
+**Round budget.** From round 3, propose **Follow-up** for a Low, benign finding outside the approved input scope. Record how the fallback behaved. The human accepts the specific finding for this approval and round before PASS. If a requested fix changes approved behavior, report it for Rework and fresh Plan approval. Keep the original finding and its blocking scope or impact visible until its resolution is verified.
 
 ## Verdict
 Write §11.3 (a few sentences: overall assessment, evidence, residual risk). Then return to the caller with your recommended verdict:

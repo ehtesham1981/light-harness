@@ -110,6 +110,7 @@ def test_br1_sweep():
 
 RULES = ("- BR-1 [Invariant]: triple(x) is 3 * x for every whole number x\n"
          "  - Input space: whole numbers 0..49\n"
+         "  - Otherwise: reject values outside the supported range\n"
          "  - Oracle: 3 * x\n"
          "  - Unacceptable failure: any x where triple(x) != 3 * x\n"
          "  - Allowed changes: none")
@@ -158,7 +159,8 @@ def probe_runs(toy: T.Toy) -> int:
 
 def add_issue_and_probe(toy: T.Toy) -> None:
     """Log RV-1 (Low, Open) in §11.2 and save a passing, counting probe RV-1.1 for it."""
-    T.edit(toy.contract, T.SEP + "\n", T.SEP + "\n| RV-1 | Low | Open | src | timing: c1 | probe 1 | AC-1 |\n")
+    T.edit(toy.contract, T.SEP + "\n", T.SEP + "\n| RV-1 | Low | Open | src | timing: c1 | probe 1; "
+           "Scope: outside; Impact: benign; Direction: more work | AC-1 |\n")
     p = toy.root / "probe_count.py"
     T.write(p, COUNTING_PROBE)
     toy.ok("probe", "add", str(p), "--issue", "RV-1", "--run", f'"{sys.executable}" {{file}} {{base}}')

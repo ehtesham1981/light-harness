@@ -108,6 +108,7 @@ def test_r3_1_cache_hit_checks_sweep_tests(base, tmp_path, case):
     results show a skipped or missing sweep test fails verify too."""
     toy = shifty_green(base, tmp_path / "t")
     toy.ok("verify")
+    before = len(toy.suite_records())
     entry = json.loads(toy.cache.read_text(encoding="utf-8"))
     assert not [n for n in entry["results"] if "sweeps" in n], entry["results"]
     assert set(entry.get("sweep_results") or {}) == {SWEEP_ID, MORE_ID}, entry
@@ -117,10 +118,12 @@ def test_r3_1_cache_hit_checks_sweep_tests(base, tmp_path, case):
         del entry["sweep_results"][MORE_ID]
     toy.cache.write_text(json.dumps(entry), encoding="utf-8")
     rc, out = toy.h("verify")
-    assert "cached" in out, out
-    assert rc == 1, f"a reused pass hid a {case} sweep test:\n{out}"
-    want = f"red-gate test is skipped: {SWEEP_ID}" if case == "skipped" else f"red-gate test no longer runs: {MORE_ID}"
-    assert any(want in l for l in failed_lines(out)), out
+    assert rc == 0, f"the invalid cached sweep evidence should cause a fresh passing run:\n{out}"
+    assert "Verification reuse: missing sweep evidence" in out, out
+    assert "cached" not in out, out
+    assert len(toy.suite_records()) > before, "verify reused the pass with invalid sweep evidence"
+    repaired = json.loads(toy.cache.read_text(encoding="utf-8"))
+    assert set(repaired.get("sweep_results") or {}) == {SWEEP_ID, MORE_ID}, repaired
 
 
 def test_r3_1_entry_without_sweep_results_runs_again(base, tmp_path):

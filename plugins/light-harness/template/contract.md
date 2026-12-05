@@ -19,12 +19,14 @@ Status: Draft
 <!-- /harness:goal -->
 
 ## 2. Business Rules
+<!-- harness:finding-scope-impact-v1 -->
 
-A rule is an Example rule unless tagged. Tag a rule that holds for **every input**, not just for a few examples: `[Invariant]` (a property of every input) or `[Preservation]` (outcomes unchanged from the base commit, apart from listed changes). A tagged rule states four things as indented sub-bullets. For example:
+A rule is an Example rule unless tagged. Tag open-ended rules as `[Invariant]` or `[Preservation]`. State the supported `Input space:` and safe fallback under `Otherwise:` as indented sub-bullets, along with `Oracle:`, `Unacceptable failure:` and `Allowed changes:`. The approved §2 defines behavior; an optional §8.4 sweep records evidence for a named high-risk rule. For example:
 
 ```
 - BR-2 [Preservation]: commands the guard already blocks or allows keep their outcome
   - Input space: prefixes × command words × targets × separators, including ones the rule doesn't know
+  - Otherwise: refuse inputs the guard cannot classify with confidence
   - Oracle: the guard at the base commit (light-harness baseline <path>)
   - Unacceptable failure: allowed now but blocked before; blocking more is acceptable only if listed
   - Allowed changes: EX-3, EX-4

@@ -201,7 +201,9 @@ class Lab:
         _write(self.task / "src" / "t.py", text)
 
     def add_issues(self) -> None:
-        rows = "".join(f"| RV-{i} | Low | Open | src | timing: c{i} | probe {i} | AC-1 |\n" for i in (1, 2, 3))
+        rows = "".join(
+            f"| RV-{i} | Low | Open | src | timing: c{i} | probe {i}; Scope: outside; Impact: benign; "
+            f"Direction: more work | AC-1 |\n" for i in (1, 2, 3))
         _edit(self.contract, SEP + "\n", SEP + "\n" + rows)
 
     def probe_script(self, name: str, exit_code: int, note: str = "") -> Path:

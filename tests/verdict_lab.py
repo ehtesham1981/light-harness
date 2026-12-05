@@ -359,7 +359,8 @@ class Lab:
         write(self.task / "src" / "t.py", text)
 
     def add_issues(self) -> None:
-        rows = "".join(f"| RV-{i} | Low | Open | src | timing: c{i} | probe {i} | AC-1 |\n" for i in (1, 2, 3))
+        rows = "".join(f"| RV-{i} | Low | Open | src | timing: c{i} | probe {i}; Scope: outside; "
+                       "Impact: benign; Direction: more work | AC-1 |\n" for i in (1, 2, 3))
         edit(self.contract, SEP + "\n", SEP + "\n" + rows)
 
     def resolve_review(self) -> None:
