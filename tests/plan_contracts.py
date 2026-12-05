@@ -149,7 +149,8 @@ SKIP_UF = "a stale total is reused from the cache"
 def invariant(br: str = "BR-2", uf: str = "a negative total is shown", failsafe: str | None = None,
               oracle: bool = True, tag: str = "Invariant") -> str:
     lines = [f"- {br} [{tag}]: the total is never below zero",
-             "  - Input space: invoice lists of 0–50 items, amounts from -1e6 to 1e6"]
+             "  - Input space: invoice lists of 0–50 items, amounts from -1e6 to 1e6",
+             "  - Otherwise: reject unsupported invoice formats"]
     if oracle:
         lines.append("  - Oracle: the sum of the amounts, clamped at zero")
     lines += [f"  - Unacceptable failure: {uf}", "  - Allowed changes: none"]
@@ -162,6 +163,7 @@ def preservation(br: str = "BR-2", uf: str = "a total that changes", tag: str = 
                  failsafe: str | None = None) -> str:
     lines = [f"- {br} [{tag}]: totals of existing invoices keep their value",
              "  - Input space: invoice lists × currencies × rounding modes",
+             "  - Otherwise: reject unsupported invoice formats",
              "  - Oracle: the summary at the base commit",
              f"  - Unacceptable failure: {uf}", "  - Allowed changes: EX-1"]
     if failsafe:

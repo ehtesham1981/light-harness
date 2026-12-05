@@ -129,7 +129,7 @@ def test_f3_redgate_refuses_sweep_tag_in_tracked_test(base, tmp_path):
 def test_f3_redgate_accepts_in_suite_sweep(base, tmp_path):
     """RV-37.3: with §8.4's entry marked `BR-1 [sweep] [in-suite]` (re-approved), the tracked tag is accepted."""
     toy = S.clone(base, "plan", tmp_path / "t")
-    T.edit(toy.contract, "- BR-1 [sweep] →", "- BR-1 [sweep] [in-suite] →")
+    T.edit(toy.contract, "- BR-1 [sweep] →", f"{S.SWEEP_POLICY}\n- BR-1 [sweep] [in-suite] →")
     rc, out = toy.human("approve", "--name", "Human Approver")
     assert rc == 0, out
     toy.ok("set-status", "Build")
@@ -137,7 +137,6 @@ def test_f3_redgate_accepts_in_suite_sweep(base, tmp_path):
     T.write(toy.task / "tests" / "test_br1_fast.py", FAST)
     toy.code(T.STUB)
     commit(toy, "tests and stub")
-    S.write_sweep(toy)
     rc, out = toy.h("redgate")
     assert rc == 0, f"red gate refused an [in-suite] sweep (exit {rc}):\n{out}"
 

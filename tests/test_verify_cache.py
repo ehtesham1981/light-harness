@@ -38,7 +38,8 @@ PART_NAMES = ["tree", "tests", "probes", "config", "version", "approval", "base"
 HEX64 = re.compile(r"[0-9a-f]{64}")
 HEX12 = r"[0-9a-f]{12}"
 CACHED_RE = re.compile(rf"^cached, key ({HEX12}) \(passed (.+)\)$")
-STALE_RE = re.compile(rf"^stale \(changed: ([a-z]+(?:, [a-z]+)*)\), stored key ({HEX12})$")
+STALE_RE = re.compile(rf"^stale \(changed: ([a-z]+(?:, [a-z]+)*)\), stored key ({HEX12})"
+                      r"(?:; environment variables: .+)?$")
 SEP = "|----|----------|--------|------|-------|-------------|------------------|"
 
 IMPL = "def triple(x):\n    return 3 * x\n"
@@ -200,7 +201,9 @@ class Lab:
         _write(self.task / "src" / "t.py", text)
 
     def add_issues(self) -> None:
-        rows = "".join(f"| RV-{i} | Low | Open | src | timing: c{i} | probe {i} | AC-1 |\n" for i in (1, 2, 3))
+        rows = "".join(
+            f"| RV-{i} | Low | Open | src | timing: c{i} | probe {i}; Scope: outside; Impact: benign; "
+            f"Direction: more work | AC-1 |\n" for i in (1, 2, 3))
         _edit(self.contract, SEP + "\n", SEP + "\n" + rows)
 
     def probe_script(self, name: str, exit_code: int, note: str = "") -> Path:
@@ -447,6 +450,28 @@ def test_ac5_status_shows_cache_state(lab):
     assert lab.verify_line() == "no cached pass"
     lab.cache.write_text("[]", encoding="utf-8")
     assert lab.verify_line() == "no cached pass"
+
+
+def test_issue58_status_names_changed_environment(lab):
+    old_value, new_value = "lh58-original-token", "lh58-replacement-token"
+    lab.extra_env = {"LH58_PROJECT_TOKEN": old_value, "LH58_REMOVED": "previous", "NODE_OPTIONS": "--no-warnings"}
+    stored = lab.first_pass()
+    raw = lab.cache.read_text(encoding="utf-8")
+    assert old_value not in raw
+    assert lab.verify_line({"SHLVL": "900", "CLAUDECODE": "another session"}).startswith("cached,")
+
+    lab.extra_env = {"LH58_PROJECT_TOKEN": new_value, "NODE_OPTIONS": "--trace-warnings"}
+    line = lab.verify_line()
+    assert line == (f"stale (changed: env), stored key {stored[:12]}; "
+                    "environment variables: LH58_PROJECT_TOKEN, LH58_REMOVED, NODE_OPTIONS")
+    assert old_value not in line and new_value not in line and "--trace-warnings" not in line
+    assert lab.stored_key() == stored
+    rc, out, ran = lab.verify()
+    assert rc == 0 and ran == 1, out
+    assert ("Verification reuse: stale (changed: env); environment variables: "
+            "LH58_PROJECT_TOKEN, LH58_REMOVED, NODE_OPTIONS") in out, out
+    assert out.index("Verification reuse:") < out.index("**Result:"), out
+    assert all(value not in out for value in (old_value, new_value, "--trace-warnings")), out
 
 
 # --- AC-6 -------------------------------------------------------------------------------------------

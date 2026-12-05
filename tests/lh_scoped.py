@@ -180,6 +180,7 @@ PRES_RULE = ("- BR-1: <rule, stated precisely enough to test>",
              "- BR-1: triple(2) is 6\n"
              "- BR-2 [Preservation]: double(x) gives the result it gave at the base commit for every int x\n"
              "  - Input space: ints from -50 to 50\n"
+             "  - Otherwise: reject non-integer inputs before calling double\n"
              "  - Oracle: x + x, as src/m.double computes it at the base commit\n"
              "  - Unacceptable failure: any other result\n"
              "  - Allowed changes: none")
@@ -194,6 +195,7 @@ INV_RULE = ("- BR-1: <rule, stated precisely enough to test>",
             "- BR-1: triple(2) is 6\n"
             "- BR-2 [Invariant]: triple(x) is a multiple of 3 for every int x\n"
             "  - Input space: ints from -50 to 50\n"
+            "  - Otherwise: reject non-integer inputs before calling triple\n"
             "  - Oracle: triple(x) % 3 == 0\n"
             "  - Unacceptable failure: any result that is not a multiple of 3\n"
             "  - Allowed changes: none")

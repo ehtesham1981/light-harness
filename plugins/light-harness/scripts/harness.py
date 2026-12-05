@@ -27,6 +27,7 @@ Run `light-harness --help` (or `python3 <plugin>/scripts/harness.py --help`) for
 from __future__ import annotations
 
 import argparse
+import ast
 import atexit
 import collections
 import contextlib
@@ -34,6 +35,7 @@ import datetime as dt
 import fnmatch
 import functools
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -464,9 +466,10 @@ def snap_of(state_sha: str) -> str:
     return git("rev-parse", f"{state_sha}^2").strip()
 
 
-def record(msg: str, extra: dict | None = None, slug: str | None = None) -> str:
+def record(msg: str, extra: dict | None = None, slug: str | None = None, *, before_publish=None) -> str:
     """Append a harness event to the task's audit trail. The commit's tree holds the contract,
-    the config and any gate records; its parents are the previous event and a code snapshot."""
+    the config and any gate records; its parents are the previous event and a code snapshot.
+    Supplied blobs replace live reads. A pre-publication check may reject the event immediately before the ref moves."""
     ref = state_ref(slug)
     prev = ref_sha(ref)
     if not prev:
@@ -479,10 +482,11 @@ def record(msg: str, extra: dict | None = None, slug: str | None = None) -> str:
                 meta, _, name = e.partition("\t")
                 name = name.rstrip("\r\n")  # entries written by 1.4.0 on Windows end in "\r"
                 entries[name] = meta.split()[2]
-    files = {"contract.md": CONTRACT.read_text(encoding=UTF8)}
-    if CONFIG.exists():
+    files = dict(extra or {})
+    if "contract.md" not in files:
+        files["contract.md"] = CONTRACT.read_text(encoding=UTF8)
+    if "config.json" not in files and CONFIG.exists():
         files["config.json"] = CONFIG.read_text(encoding=UTF8)
-    files.update(extra or {})
     for name, content in files.items():
         if content is None:
             entries.pop(name, None)
@@ -490,6 +494,8 @@ def record(msg: str, extra: dict | None = None, slug: str | None = None) -> str:
             entries[name] = git("hash-object", "-w", "--stdin", input=content).strip()
     tree = git("mktree", input="".join(f"100644 blob {b}\t{n}\n" for n, b in sorted(entries.items()))).strip()
     sha = git(*ident(), "commit-tree", tree, "-p", prev or prev_new, "-p", snapshot(), "-m", msg).strip()
+    if before_publish is not None:
+        before_publish()
     git("update-ref", "-m", msg, ref, sha, prev or "0" * 40)
     return sha
 
@@ -765,8 +771,7 @@ def deviation_paths(text: str | None = None) -> list[str]:
 # --- rules over an input space: kinds, sweeps, oracles, probes, issue classes ---------------------
 # A business rule is an Example rule (the default), an Invariant (a property of every input) or a
 # Preservation rule (outcomes unchanged from the base commit, apart from listed changes). The last two
-# cover an open-ended input space, so a few examples can't prove them: the plan names a generated
-# sweep and an oracle for each, and the tests and the reviewer sweep the space.
+# cover an open-ended input space. A plan can opt a rule in to additional generated coverage.
 RULE_KINDS = {"example": "Example", "invariant": "Invariant", "preservation": "Preservation"}
 SPACE_KINDS = ("Invariant", "Preservation")
 RULE_FIELDS = {"input space": "Input space", "oracle": "Oracle", "unacceptable failure": "Unacceptable failure",
@@ -775,7 +780,7 @@ _BULLET = re.compile(r"^([ \t]*)(?:[-*+]|\d+[.)])\s+(.*)$")
 _EMPH = r"(?:\*\*|__|\*|_|`)?"
 _RULE_ID = re.compile(rf"{_EMPH}(BR-\d+){_EMPH}\s*(.*)$")
 _TAG = re.compile(rf"{_EMPH}([\[(])([^\])\n]*)[\])]{_EMPH}\s*")
-_FIELD = re.compile(r"(input space|oracle|unacceptable failure(?: direction)?|allowed changes?|fail[- ]?safe)\s*:\s*(.*)",
+_FIELD = re.compile(r"(input space|otherwise|oracle|unacceptable failure(?: direction)?|allowed changes?|fail[- ]?safe)\s*:\s*(.*)",
                     re.I)
 # The `critical` modifier on a tagged rule (#22): the kind and `critical`, comma-separated, either order.
 SPACE_KIND_WORDS = ("invariant", "preservation")
@@ -854,7 +859,12 @@ def _parse_rules(text: str | None):
             # a field's value may be just ids ("Allowed changes: EX-3, EX-4"), unlike filled()'s content
             if re.sub(r"<[^>]*>", "", f.group(2)).strip(" \t-|*:`_()[],→>"):
                 key = f.group(1).lower()
-                key = "fail-safe" if key.startswith("fail") else next(k for k in RULE_FIELDS if key.startswith(k.split()[0]))
+                if key.startswith("fail"):
+                    key = "fail-safe"
+                elif key != "otherwise":
+                    key = next(k for k in RULE_FIELDS if key.startswith(k.split()[0]))
+                if key in ("input space", "otherwise") and key in cur["fields"]:
+                    probs.append(f"{br}: define {f.group(1)} only once")
                 cur["fields"][key] = f.group(2).strip()
             continue
         if re.search(r"\bBR-\d+", line) and (_KIND_WORD.search(line.split(":", 1)[0]) or _KIND_WRAPPED.search(line)):
@@ -870,12 +880,32 @@ def rule_specs(text: str | None = None) -> dict:
     return _parse_rules(text)[0]
 
 
+def scope_plan_problems(text: str) -> list[str]:
+    """New approvals define supported inputs and a safe fallback for each open-ended rule."""
+    problems = []
+    for br, spec in rule_specs(text).items():
+        if spec["kind"] not in SPACE_KINDS:
+            continue
+        for key, label in (("input space", "supported Input space"), ("otherwise", "Otherwise")):
+            if not filled(spec["fields"].get(key, "")):
+                problems.append(f"{br}: state {label}: under the rule (supported inputs and safe fallback)")
+    return problems
+
+
 def sweep_entries(text: str | None, br: str) -> list[str]:
     """§8.4 bullets that hold `[sweep]` and the rule's id, each with its more-indented sub-lines."""
-    lines, out = block("test-strategy", text).splitlines(), []
+    strategy = block("test-strategy", text)
+    lines, out = strategy.splitlines(), []
+    legacy = _SWEEP_POLICY not in strategy
     for i, line in enumerate(lines):
         m = _BULLET.match(line)
-        if not m or "[sweep]" not in line or not re.search(rf"\b{re.escape(br)}\b", line):
+        if not m or "[sweep]" not in line:
+            continue
+        named = _SWEEP_TAG.match(m[2])
+        if legacy:
+            if not re.search(rf"\b{re.escape(br)}\b", line):
+                continue
+        elif not named or named[1] != br:
             continue
         ind, chunk = _indent(m.group(1)), [line]
         for nxt in lines[i + 1:]:
@@ -886,11 +916,64 @@ def sweep_entries(text: str | None, br: str) -> list[str]:
     return out
 
 
+_SWEEP_FIELDS = ("generator", "supported inputs", "fallback", "oracle", "stage", "budget (seconds)")
+_SWEEP_FIELD = re.compile(r"^\s*[-*+]\s+(" + "|".join(map(re.escape, _SWEEP_FIELDS)) + r"):\s*(.*)$", re.I)
+_SWEEP_TAG = re.compile(r"\b(BR-\d+)\s+\[sweep\]")
+_SWEEP_STAGES = ("Build", "Review")
+_SWEEP_POLICY = "<!-- sweep-policy: opt-in -->"
+
+
+def _sweep_fields(entry: str) -> dict:
+    fields = {}
+    for line in entry.splitlines()[1:]:
+        match = _SWEEP_FIELD.fullmatch(line)
+        if match:
+            key, value = match.groups()
+            key = key.lower()
+            fields[key] = value.strip() if key not in fields and filled(value) else ""
+    return fields
+
+
+def _staged_sweeps(text: str | None) -> dict[str, tuple[str, int]]:
+    """Approved exploratory rules, with the first stage to run and the per-rule runtime limit."""
+    strategy = block("test-strategy", text)
+    if _SWEEP_POLICY not in strategy:
+        return {}
+    schedule = {}
+    for line in strategy.splitlines():
+        bullet = _BULLET.match(line)
+        if not bullet or not (head := _SWEEP_TAG.match(bullet[2])):
+            continue
+        br = head[1]
+        entries = sweep_entries(text, br)
+        if len(entries) != 1 or IN_SUITE in entries[0].splitlines()[0]:
+            continue
+        fields = _sweep_fields(entries[0])
+        stage, raw = fields.get("stage"), fields.get("budget (seconds)", "")
+        try:
+            budget = int(raw) if re.fullmatch(r"[0-9]+", raw) else 0
+        except ValueError:  # the interpreter may limit excessively long integer literals
+            budget = 0
+        if all(fields.get(key) for key in _SWEEP_FIELDS) and stage in _SWEEP_STAGES and budget > 0:
+            schedule[br] = (stage, budget)
+    return schedule
+
+
 def sweep_plan_problems(text: str | None = None) -> list[str]:
-    """Plan-gate problems: §2 lines that name a kind but don't parse as one, duplicate ids, unknown rule
-    kinds, and Invariant/Preservation rules without their four parts or without a §8.4 sweep entry
-    naming a generator and an oracle."""
+    """Validate input-space rules and any generated coverage the plan opts in to."""
     specs, probs = _parse_rules(text)
+    strategy = block("test-strategy", text)
+    modern = _SWEEP_POLICY in strategy
+    legacy_approval = not modern and "[sweep]" in strategy and ROOT is not None and approval_state(text)[0]
+    staged = _staged_sweeps(text)
+    for line in strategy.splitlines():
+        bullet = _BULLET.match(line)
+        if legacy_approval or not bullet or "[sweep]" not in bullet[2]:
+            continue
+        head = _SWEEP_TAG.match(bullet[2])
+        if not head or specs.get(head[1], {}).get("kind") not in SPACE_KINDS:
+            probs.append("§8.4: start each sweep entry with `BR-n [sweep]` naming an Invariant or Preservation rule: "
+                         + bullet[2])
     for br, s in specs.items():
         kind = s["kind"]
         if kind not in RULE_KINDS.values():
@@ -904,8 +987,24 @@ def sweep_plan_problems(text: str | None = None) -> list[str]:
                          f"e.g. `  - {miss[0]}: …`; Allowed changes may be `none`)")
         entries = sweep_entries(text, br)
         if not entries:
-            probs.append(f"{br} [{kind}] has no [sweep] entry in §8.4: a bullet with `{br} [sweep]` and the test, "
-                         "naming its `generator:` (dimensions, deterministic) and `oracle:`")
+            continue
+        exploratory = [e for e in entries if IN_SUITE not in e.splitlines()[0]]
+        if not exploratory and not modern and not legacy_approval:
+            probs.append(f"{br}: add `{_SWEEP_POLICY}` inside the §8.4 test strategy block for a new sweep")
+            continue
+        if exploratory and br not in staged and not legacy_approval:
+            if len(entries) != 1:
+                probs.append(f"{br}: use one §8.4 [sweep] entry per rule for an exploratory sweep")
+            else:
+                fields = _sweep_fields(exploratory[0])
+                missing = [key for key in _SWEEP_FIELDS if not fields.get(key)]
+                if missing:
+                    probs.append(f"{br}: its §8.4 [sweep] entry needs these sub-bullets: {', '.join(missing)}")
+                elif not modern:
+                    probs.append(f"{br}: add `{_SWEEP_POLICY}` inside the §8.4 test strategy block for a new sweep")
+                else:
+                    probs.append(f"{br}: its §8.4 [sweep] entry needs Stage: Build or Review and a positive "
+                                 "whole-number Budget (seconds)")
             continue
         def named(key: str, s: str):  # the key with a value after it, not a bare `oracle:`
             return re.search(rf"\b{key}\s*:[ \t]*[^\s<]", s, re.I)
@@ -933,10 +1032,18 @@ def sweep_tag_lines(src: str) -> list[str]:
     return [l for l in src.splitlines() if "[sweep]" in l and not l.lstrip().startswith(("#", "//"))]
 
 
-def missing_sweeps(text: str | None, tests_text: str) -> list[str]:
-    """Invariant/Preservation rules with no line in the tests holding both their id and `[sweep]`."""
+def missing_sweeps(text: str | None, tests_text: str, *, tracked_text: str | None = None) -> list[str]:
+    """Rules with a planned §8.4 sweep but no matching sweep tag in the tests."""
     tagged = sweep_tag_lines(tests_text)
+    if _SWEEP_POLICY in block("test-strategy", text):
+        all_ids = {br for line in tagged for br in _SWEEP_TAG.findall(line)}
+        tracked_ids = (all_ids if tracked_text is None else
+                       {br for line in sweep_tag_lines(tracked_text) for br in _SWEEP_TAG.findall(line)})
+        keep = in_suite_rules(text)
+        return [br for br, spec in rule_specs(text).items() if spec["kind"] in SPACE_KINDS and sweep_entries(text, br)
+                and br not in (tracked_ids if br in keep else all_ids)]
     return [br for br, s in rule_specs(text).items() if s["kind"] in SPACE_KINDS
+            and sweep_entries(text, br)
             and not any(re.search(rf"\b{re.escape(br)}\b", l) for l in tagged)]
 
 
@@ -985,25 +1092,154 @@ def tracked_sweep_tags(text: str | None, files: dict) -> list[tuple[str, str]]:
     this task added (task_added_text), so an earlier task's tag in a file this task edits isn't counted."""
     keep = in_suite_rules(text)
     brs = [br for br, s in rule_specs(text).items() if s["kind"] in SPACE_KINDS and br not in keep]
+    exact = _SWEEP_POLICY in block("test-strategy", text)
     out = []
     for f, src in files.items():
         lines = sweep_tag_lines(src)
-        out += [(f, br) for br in brs if any(re.search(rf"\b{re.escape(br)}\b", l) for l in lines)]
+        tags = {br for line in lines for br in _SWEEP_TAG.findall(line)} if exact else {
+            br for br in brs if any(re.search(rf"\b{re.escape(br)}\b", line) for line in lines)}
+        out.extend((f, br) for br in brs if br in tags)
     return out
 
 
-def sweep_test_names(files: dict, brs) -> set:
+def sweep_test_names(files: dict, brs, *, exact: bool = False) -> set:
     """(module, name) of each test whose own chunk carries `<BR> [sweep]` for one of `brs`: the test file's
     dotted module path (`tests/test_x.py` → `tests.test_x`) with its Python test function names, and
     with the titles of its it()/test() calls."""
-    names = set()
+    names, brs = set(), set(brs)
     for path, src in files.items():
         module = re.sub(r"\.[^./]+$", "", path).replace("/", ".")
+        if exact and path.endswith(".py"):
+            try:
+                pending = [(module, node) for node in ast.parse(src).body]
+            except SyntaxError:
+                continue
+            while pending:
+                qualifier, node = pending.pop()
+                if isinstance(node, ast.ClassDef):
+                    pending.extend((f"{qualifier}.{node.name}", child) for child in node.body)
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test"):
+                    if brs.intersection(_SWEEP_TAG.findall(ast.get_docstring(node) or "")):
+                        names.add((qualifier, node.name))
+            continue
         for chunk in test_chunks(src):
-            if any(re.search(rf"\b{re.escape(b)}\b", l) for l in sweep_tag_lines(chunk) for b in brs):
+            tags = sweep_tag_lines(chunk)
+            matching = (any(brs.intersection(_SWEEP_TAG.findall(line)) for line in tags) if exact else
+                        any(re.search(rf"\b{re.escape(b)}\b", line) for line in tags for b in brs))
+            if matching:
                 names.update((module, n) for n in re.findall(r"def\s+(test\w*)", chunk))
-                names.update((module, n) for n in re.findall(r"\b(?:it|test)(?:\.\w+)?\s*\(\s*['\"`]([^'\"`]+)", chunk))
+                names.update((module, re.sub(r"\\(['\"`\\])", r"\1", title))
+                             for _, title in re.findall(
+                                 r"\b(?:it|test)(?:\.\w+)?\s*\(\s*(['\"`])((?:\\.|(?:(?!\1).))*)\1",
+                                 chunk, re.S))
     return names
+
+
+def _sweep_batches(schedule: dict, files: dict) -> tuple[dict, list[str]]:
+    """Bind runnable locked files to rules. A file gets exactly one stage and budget."""
+    batches = {br: {} for br in schedule}
+    problems, owners = [], {}
+    for path, src in files.items():
+        rules = {br for line in sweep_tag_lines(src) for br in _SWEEP_TAG.findall(line)}
+        br = next(iter(rules)) if len(rules) == 1 else None
+        names = sweep_test_names({path: src}, [br], exact=True) if br in schedule else set()
+        if not names:
+            problems.append(f"{path}: expected tests tagged for exactly one approved exploratory sweep rule")
+            continue
+        batches[br][path] = src
+        for module, name in sorted(names):
+            # Some reporters omit package prefixes. Such results must still identify one test.
+            identifier = (module.rsplit(".", 1)[-1], name) if "[sweep]" not in name else ("", name)
+            previous = owners.setdefault(identifier, path)
+            if previous != path:
+                problems.append(f"{path}: sweep test {name} shares a report identifier with {previous}")
+    problems.extend(f"{br}: no generated sweep test file tagged `{br} [sweep]`" for br, files in batches.items()
+                    if not files)
+    return batches, problems
+
+
+def _sweep_result_problems(br: str, files: dict, results: dict) -> list[str]:
+    names = sweep_test_names(files, [br], exact=True)
+    passing = [(test.partition("::")[0].lstrip("."), test.partition("::")[2])
+               for test, outcome in results.items() if outcome == "passed"]
+    titles = {title for _, title in passing}
+    return [f"{br}: {name} did not report a passing result"
+            for module, name in sorted(names)
+            if not (name in titles if "[sweep]" in name else
+                    any(cls and (module.lstrip(".") == cls or module.endswith("." + cls))
+                        and name == title.partition("[")[0] for cls, title in passing))]
+
+
+def _in_suite_result_problems(text: str | None, files: dict, results: dict) -> list[str]:
+    """Require each planned in-suite sweep to identify a tagged test with a passing suite result."""
+    rules = in_suite_rules(text)
+    if not rules:
+        return []
+    def same_file(expected: str, reported: str) -> bool:
+        expected = Path(expected.replace("\\", "/")).as_posix()
+        actual = Path(reported).resolve() if Path(reported).is_absolute() else (ROOT / reported).resolve()
+        try:
+            reported = actual.relative_to(ROOT.resolve()).as_posix()
+        except ValueError:
+            return False
+        return reported == expected
+
+    def same_module(module: str, classname: str, source: str | None) -> bool:
+        raw = classname.replace("\\", "/")
+        if "/" in raw or Path(classname).is_absolute():
+            match = re.match(r"^(.*?\.(?:mjs|cjs|js|jsx|ts|tsx|py))(?:\.(.*))?$", raw, re.I)
+            if not match or not source:
+                return False
+            reported = match[1]
+            if Path(reported).is_absolute():
+                try:
+                    reported = Path(reported).resolve().relative_to(ROOT.resolve()).as_posix()
+                except ValueError:
+                    return False
+            else:
+                reported = Path(reported).as_posix()
+                while reported.startswith("./"):
+                    reported = reported[2:]
+            source = Path(source.replace("\\", "/")).as_posix()
+            file_module = re.sub(r"\.[^./]+$", "", source).replace("/", ".")
+            class_suffix = module[len(file_module):].lstrip(".") if module.startswith(file_module + ".") else ""
+            return reported == source and (match[2] or "").lstrip(".") == class_suffix
+        raw = re.sub(r"\.(?:mjs|cjs|js|jsx|ts|tsx|py)$", "", raw, flags=re.I)
+        return module.lstrip(".") == raw.lstrip(".")
+
+    problems = []
+    for br in sorted(rules):
+        planned = sweep_test_names(files, [br], exact=_SWEEP_POLICY in block("test-strategy", text))
+        if not planned:
+            problems.append(f"{br}: [in-suite] has no tagged test in the suite results")
+            continue
+        for module, name in sorted(planned):
+            source = next((path for path in files if
+                           re.sub(r"\.[^./]+$", "", path).replace("/", ".") == module), None)
+            if source is None and module:
+                source = next((path for path in files if path.endswith(".py") and
+                               module.startswith(re.sub(r"\.[^./]+$", "", path).replace("/", ".") + ".")),
+                              None)
+            passed = False
+            for test, outcome in results.items():
+                if outcome != "passed":
+                    continue
+                classname, _, title = test.partition("::")
+                title_match = name == title if "[sweep]" in name else name == title.partition("[")[0]
+                if not title_match:
+                    continue
+                reported_file = LAST_FILES.get(test)
+                if reported_file:
+                    origin_match = bool(source and same_file(source, reported_file)
+                                        and classname and same_module(module, classname, source))
+                else:
+                    origin_match = bool(source and classname and same_module(module, classname, source))
+                if origin_match:
+                    passed = True
+                    break
+            if not passed:
+                problems.append(f"{br}: {name} did not report a passing suite result")
+    return problems
 
 
 def is_tagged_sweep(junit_name: str, names: set) -> bool:
@@ -2972,7 +3208,8 @@ def check_init(text: str) -> list[str]:
     return p
 
 
-def check_plan(text: str) -> list[str]:
+def check_plan(text: str, *, cfg: dict | None = None) -> list[str]:
+    """Validate a plan with the supplied effective config, or load the live config by default."""
     p = check_init(text)
     if not table_rows("risks", text):
         p.append("§7.2 has no risks (if truly none, add a row saying so and why)")
@@ -2988,13 +3225,15 @@ def check_plan(text: str) -> list[str]:
     if missing:
         p.append(f"ACs not covered by §8.3 steps / §8.4 test strategy: {', '.join(missing)}")
     try:
-        _cfg = load_config()
-        cmd_files_problem = test_cmd_files_problem(_cfg) or test_file_globs_problem(_cfg)
+        if cfg is None:
+            cfg = load_config()
+        cmd_files_problem = test_cmd_files_problem(cfg) or test_file_globs_problem(cfg)
     except (OSError, ValueError, TypeError, AttributeError):  # an unreadable config fails elsewhere, as before
         cmd_files_problem = None
     if cmd_files_problem:
         p.append(cmd_files_problem)
-    return p + sweep_plan_problems(text) + level_problems(text) + small_plan_problems(text) + failsafe_problems(text)
+    return (p + sweep_plan_problems(text) + level_problems(text) + small_plan_problems(text)
+            + failsafe_problems(text) + scope_plan_problems(text))
 
 
 # --- task levels, review rounds and the review tree (#22) ----------------------
@@ -3153,6 +3392,172 @@ def follow_ups(rows: list[dict]) -> list[dict]:
     return [r for r in rows if is_follow_up(r.get("status", ""))]
 
 
+_FINDING_FIELD = re.compile(r"(?:^|;\s*)(scope|impact)\s*:\s*([^;]*)", re.I)
+_FINDING_SCOPES = {"supported", "fallback", "outside", "uncertain"}
+_BLOCKING_IMPACTS = {"contract violation", "regression", "unsafe"}
+_FOLLOW_UP_EVENT = "harness: follow-up-accepted"
+_FOLLOW_UP_FILE = "follow-up-accepted.json"
+_FINDING_SCHEMA_MARKER = "<!-- harness:finding-scope-impact-v1 -->"
+
+
+def finding_schema_approved(text: str | None = None) -> bool:
+    return _FINDING_SCHEMA_MARKER in block("plan", text)
+
+
+def finding_fields(row: dict) -> dict:
+    """Read the structured scope and impact labels in a §11.2 description."""
+    fields = {}
+    for key, value in _FINDING_FIELD.findall(row.get("description", "")):
+        key = key.lower()
+        fields[key] = value.strip().lower() if key not in fields else ""
+    return fields
+
+
+def finding_blocks(fields: dict) -> bool:
+    return (fields.get("scope") in {"supported", "fallback", "uncertain"}
+            or fields.get("impact") in _BLOCKING_IMPACTS)
+
+
+def finding_problems(row: dict, fields: dict, rules: dict, approved_acs: set[str],
+                     *, require_evidence: bool) -> list[str]:
+    refs = re.split(r"\s*,\s*", row.get("ref", "").upper())
+    approved_refs = approved_acs | {br for br, spec in rules.items() if filled(spec["text"])}
+    follow_up = is_follow_up(row["status"])
+    problems = []
+    if require_evidence or fields or follow_up:
+        if not re.fullmatch(r"RV-\d+", row["id"], re.I):
+            problems.append("give the finding an RV-n ID")
+        if fields.get("scope") not in _FINDING_SCOPES:
+            problems.append("state Scope: supported, fallback, outside, or uncertain in the description")
+        if fields.get("impact") not in _BLOCKING_IMPACTS | {"benign"}:
+            problems.append("state Impact: contract violation, regression, unsafe, or benign in the description")
+        if not all(ref in approved_refs or ref == "PLAN" for ref in refs):
+            problems.append("reference the affected approved BR, AC or Plan")
+        evidence = _DIRECTION.sub("", _FINDING_FIELD.sub("", row.get("description", "")))
+        if not filled(evidence.strip(" ;")) or not re.search(r"\w", evidence):
+            problems.append("describe the concrete input, expected behavior and observed impact")
+        if issue_direction(row) is None:
+            problems.append("state Direction: wrong result or Direction: more work")
+    if follow_up:
+        if (fields.get("scope") != "outside" or fields.get("impact") != "benign"
+                or row["severity"].lower() != "low"):
+            problems.append("Follow-up requires a Low, benign finding outside the approved scope with its fallback met")
+        directions = [direction.lower() for cell in row.values() for direction in _DIRECTION.findall(cell)]
+        if directions != ["more work"]:
+            problems.append("Follow-up must state only Direction: more work")
+        if not all(ref in approved_refs for ref in refs):
+            problems.append("Follow-up must cite an approved BR or AC")
+        if any(spec["kind"] in SPACE_KINDS for spec in rules.values()) and not any(ref in rules for ref in refs):
+            problems.append("Follow-up must cite the affected BR when the approved plan has open-ended rules")
+        if any(ref in rules and rules[ref]["kind"] in SPACE_KINDS
+               and not all(filled(rules[ref]["fields"].get(key, "")) for key in ("input space", "otherwise"))
+               for ref in refs):
+            problems.append("Follow-up needs supported inputs and a fallback in the approved open-ended rule")
+    return problems
+
+
+def review_approval():
+    """The original approval event and contract. Config amendments do not replace it."""
+    row = latest("harness: plan-approved")
+    if row is None:
+        return "", ""
+    return row[1], state_file(row[1], "contract.md")
+
+
+def prior_blocking_findings(audit: list[tuple[int, str, str]]) -> set[str]:
+    snapshots = []
+    for _, sha, subject in audit:
+        if subject.startswith(("harness: task-start", "harness: verdict pass")):
+            break
+        if subject.startswith(("harness: verdict fail", "harness: review-requested")):
+            snapshots.append(sha)
+    blocked = set()
+    for sha in reversed(snapshots):
+        for row in issue_rows(state_file(sha, "contract.md")):
+            fields = finding_fields(row)
+            if fields.get("scope") in {"supported", "fallback"} or fields.get("impact") in _BLOCKING_IMPACTS:
+                if row["status"].lower() == "resolved":
+                    blocked.discard(row["id"].upper())
+                else:
+                    blocked.add(row["id"].upper())
+    return blocked
+
+
+def follow_up_key(approval_sha: str, round_: int, row: dict) -> dict:
+    return {"approval": approval_sha, "round": round_, "finding": row}
+
+
+def accepted_follow_ups(audit: list[tuple[int, str, str]]) -> dict:
+    accepted = {}
+    for _, sha, subject in audit:
+        if not subject.startswith(_FOLLOW_UP_EVENT + " "):
+            continue
+        data = _json_or_raw(state_file(sha, _FOLLOW_UP_FILE))
+        if isinstance(data, dict) and isinstance(data.get("key"), dict):
+            finding = data["key"].get("finding")
+            if (isinstance(finding, dict) and isinstance(finding.get("id"), str)
+                    and all(isinstance(data.get(k), str) and data[k].strip() for k in ("actor", "reason"))):
+                accepted.setdefault(finding["id"], data["key"])
+    return accepted
+
+
+def cmd_accept_follow_up(args):
+    require_human("accept-follow-up")
+    actor, reason = args.name.strip(), args.reason.strip()
+    for label, value in (("--name", actor), ("--reason", reason)):
+        if not value or re.search(r"[\r\n]", value):
+            die(f"{label} must be nonempty and on one line")
+
+    def candidate(text):
+        if get_status(text) != "Review":
+            die("accept-follow-up requires Review")
+        round_ = review_round(text)
+        if round_ < FOLLOW_UP_ROUND:
+            die(f"Follow-up is allowed from review round {FOLLOW_UP_ROUND} (this is round {round_})")
+        ok, msg, _ = approval_state(text)
+        if not ok:
+            die(msg)
+        approval_sha, approved = review_approval()
+        if not approved or plan_hash(approved) != plan_hash(text):
+            die("the approved plan snapshot does not match; return to Plan for fresh approval")
+        matches = [r for r in issue_rows(text) if r["id"].upper() == args.id.upper()]
+        if len(matches) != 1 or not is_follow_up(matches[0]["status"]):
+            die(f"{args.id}: expected one finding with status Follow-up")
+        row = matches[0]
+        problems = finding_problems(row, finding_fields(row), rule_specs(approved), set(acs(approved)),
+                                    require_evidence=True)
+        if row["id"].upper() in prior_blocking_findings(harness_log()):
+            problems.append("earlier blocking findings require verified resolution")
+        if problems:
+            die(f"{row['id']}: " + "; ".join(problems))
+        return follow_up_key(approval_sha, round_, row)
+
+    ref = state_ref()
+    tip = ref_sha(ref)
+    text = contract()
+    key = candidate(text)
+    row = key["finding"]
+    audit = harness_log()
+    if accepted_follow_ups(audit).get(row["id"]) == key:
+        print(f"✓ {row['id']} already accepted for review round {key['round']}.")
+        return
+    print(f"Review round {key['round']}, plan approval {key['approval']}")
+    for field, value in row.items():
+        print(f"{field.capitalize()}: {value}")
+    print(f"Acceptance reason: {reason}")
+    confirm("ACCEPT", f'Accept this follow-up as "{actor}"?')
+
+    def before_publish():
+        if ref_sha(ref) != tip or candidate(contract()) != key or ref_sha(ref) != tip:
+            die("review changed while confirming; run accept-follow-up again")
+
+    payload = {"key": key, "actor": actor, "reason": reason}
+    record(f"{_FOLLOW_UP_EVENT} {row['id']} by {actor}: {reason}",
+           {"contract.md": text, _FOLLOW_UP_FILE: json.dumps(payload, ensure_ascii=False) + "\n"},
+           before_publish=before_publish)
+    print(f"✓ Accepted follow-up {row['id']}.")
+
+
 def gh_issue_command(slug: str, round_: int, row: dict) -> str:
     """`gh issue create --title <q> --body <q>` with shlex-quoted title and body."""
     desc = row.get("description", "")
@@ -3231,7 +3636,7 @@ def task_levels(slugs) -> dict:
     return out
 
 
-def approval_state(text: str | None = None):
+def approval_state(text: str | None = None, *, check_config: bool = False):
     """Return (ok, message, log_index)."""
     row = latest("harness: plan-approved")
     # A Done task that was reopened starts again at its PASS verdict; an older approval is stale.
@@ -3244,6 +3649,14 @@ def approval_state(text: str | None = None):
     if not m or m.group(1) != current:
         return False, (f"plan changed after approval (approved {m.group(1) if m else '?'}, "
                        f"current {current}); re-approval required"), row[0]
+    if check_config:
+        if plan_hash(state_file(row[1], "contract.md")) != current:
+            return False, "the approval snapshot does not match its plan hash; re-approval required", row[0]
+        effective = effective_approved_row()
+        approved = state_file(effective[1], "config.json") or None
+        live = _approval_config_text()
+        if (approved is None) != (live is None) or not _same(_json_or_raw(approved or ""), _json_or_raw(live or "")):
+            return False, "config.json changed after the plan was approved; run `approve` in Plan", row[0]
     return True, row[2].removeprefix("harness: "), row[0]
 
 
@@ -3402,7 +3815,7 @@ def run_suite(cfg: dict, gate: str, files=None, scope=None) -> tuple[int, str, d
 
 
 def run_sweeps(cfg: dict, gate: str, files: list[str], cache: str | None = None,
-               key: str | None = None) -> tuple[int, str, dict]:
+               key: str | None = None, *, budget: int | None = None) -> tuple[int, str, dict]:
     """The task's sweeps as their own pass (scope "sweep"), after the regression suite; returns
     run_tests's tuple, whose results are the sweeps' only. Sweep results stay in that channel: LAST_RESULTS
     and LAST_FILES keep the regression suite's (the next task's baseline, the red gate's `tests` and
@@ -3412,6 +3825,8 @@ def run_sweeps(cfg: dict, gate: str, files: list[str], cache: str | None = None,
     # one sweep at a time on the machine, and one worker inside it: `{concurrency}` is 1 in the sweep pass
     cfg = dict(cfg, test_cmd_files=[a.replace(CONC, "1") if isinstance(a, str) else a
                                     for a in cfg.get("test_cmd_files") or []])
+    if budget is not None:
+        cfg["suite_timeout"] = budget
     try:
         with sweep_lock(gate), suite_timer(gate, cache, key, scope="sweep") as run:
             ret = run_tests(cfg, files=files)
@@ -3597,6 +4012,14 @@ def scripts_hash() -> str:
     return h.hexdigest()
 
 
+def _reuse_env() -> dict[str, str]:
+    return {k: v for k, v in clean_env().items() if k.upper() not in VOLATILE_ENV}
+
+
+def _reuse_part_hash(value) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode(UTF8)).hexdigest()
+
+
 def reuse_parts(cfg: dict, saved: list[dict], rg_state: str, appr_state: str) -> dict:
     """Everything a suite or probe run's outcome depends on that the harness can see, one hash per part,
     in the order `status` names changed parts: the code (tracked and untracked files as in the working
@@ -3605,7 +4028,6 @@ def reuse_parts(cfg: dict, saved: list[dict], rg_state: str, appr_state: str) ->
     the environment the suite and probes run with (a pass under a PYTHONPATH shim isn't reused by a run
     without it). Only the hashes are kept, never the values (the environment may hold secrets)."""
     base = task_base_row()
-    env = {k: v for k, v in clean_env().items() if k.upper() not in VOLATILE_ENV}
     values = {
         "tree": [worktree_tree(), raw_tree(ROOT), ignored_names(cfg)],
         "tests": rg_state,
@@ -3617,9 +4039,9 @@ def reuse_parts(cfg: dict, saved: list[dict], rg_state: str, appr_state: str) ->
         "approval": appr_state,
         "base": snap_of(base[1]) if base else "",
         "python": sys.executable,
-        "env": env,
+        "env": _reuse_env(),
     }
-    return {k: hashlib.sha256(json.dumps(v, sort_keys=True).encode(UTF8)).hexdigest() for k, v in values.items()}
+    return {k: _reuse_part_hash(v) for k, v in values.items()}
 
 
 def reuse_key(cfg: dict, saved: list[dict], rg_state: str, appr_state: str) -> str:
@@ -3651,16 +4073,131 @@ def stored_reuse():
     return c
 
 
-def load_reuse(key: str):
-    """The reuse decision: the stored entry if it is a pass stored under exactly this key, else None."""
-    c = stored_reuse()
-    if c is None or c.get("key") != key or c.get("result") != "pass":
+_READ_REUSE_ENTRY = object()
+
+
+def load_reuse(key: str, *, entry=_READ_REUSE_ENTRY):
+    """Return a passing entry with this key. An explicit entry is a snapshot from stored_reuse()."""
+    if entry is _READ_REUSE_ENTRY:
+        entry = stored_reuse()
+    if entry is None or entry.get("key") != key or entry.get("result") != "pass":
         return None
-    return c
+    return entry
 
 
 def drop_reuse():
     reuse_file().unlink(missing_ok=True)
+
+
+_ENV_DIAGNOSTICS = "env_fingerprints"
+_ENV_KEY = "verify-env-hmac.key"
+_ENV_KEY_BYTES = 32
+_DIAGNOSTIC_HASH = re.compile(r"[0-9a-f]{64}")
+_PRINTABLE_ENV_NAME = re.compile(r"[\w.()%+-]+")
+
+
+def _win_private_env_key(path: Path) -> bool:
+    """Check that this user owns the saved key and its private DACL is intact."""
+    import ctypes
+    from ctypes import wintypes
+
+    expected = _private_sd()
+    if expected is None:
+        return False
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    get_security = adv.GetFileSecurityW
+    get_security.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+                             ctypes.POINTER(wintypes.DWORD)]
+    to_sddl = adv.ConvertSecurityDescriptorToStringSecurityDescriptorW
+    to_sddl.argtypes = [ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(wintypes.LPWSTR),
+                        ctypes.c_void_p]
+    kernel.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel.LocalFree.restype = ctypes.c_void_p
+    owner, dacl = 0x1, 0x4
+    size = wintypes.DWORD()
+    get_security(_ext(path), owner | dacl, None, 0, ctypes.byref(size))
+    if not size.value:
+        return False
+    actual = ctypes.create_string_buffer(size.value)
+    if not get_security(_ext(path), owner | dacl, actual, size.value, ctypes.byref(size)):
+        return False
+
+    def sddl(descriptor, info):
+        result = wintypes.LPWSTR()
+        if not to_sddl(descriptor, 1, info, ctypes.byref(result), None):
+            return None
+        try:
+            # Inheritance flags on the DACL's allowed entries have no effect on a regular file.
+            return result.value.replace(";OICI;", ";;")
+        finally:
+            kernel.LocalFree(result)
+
+    policy = sddl(expected, dacl)
+    if policy is None or sddl(actual, dacl) != policy:
+        return False
+    # The first ACE in _private_sd() is for the current user, before SYSTEM and Administrators.
+    user_sid = policy.partition(";;;")[2].partition(")")[0]
+    return bool(user_sid) and sddl(actual, owner) == f"O:{user_sid}"
+
+
+def _verify_env_key(state: Path, *, create: bool = False) -> bytes | None:
+    """Use an owner-only local key. Inaccessible, damaged or insecure storage disables details."""
+    try:
+        parent = state.lstat()
+        if _is_link_stat(parent) or not stat.S_ISDIR(parent.st_mode):
+            return None
+        path = state / _ENV_KEY
+        if create and not os.path.lexists(path):
+            tmp = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+            key = secrets.token_bytes(_ENV_KEY_BYTES)
+            if os.name == "nt":
+                if _private_sd() is None:
+                    return None
+                _write_private_file(tmp, key)
+            else:
+                _write_new_file(tmp, key, 0o600)
+            try:
+                # Publish a complete key without replacing a concurrent writer's key.
+                with contextlib.suppress(FileExistsError):
+                    os.link(tmp, path)
+            finally:
+                tmp.unlink()
+        st = path.lstat()
+        if _is_link_stat(st) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            return None
+        if os.name == "nt":
+            if not _win_private_env_key(path):
+                return None
+        elif st.st_uid != os.geteuid() or st.st_mode & 0o077:
+            return None
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        # A path replaced with a FIFO after lstat must not hang this optional diagnostic.
+        flags |= getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(path, flags), "rb") as stream:
+            if not os.path.samestat(st, os.fstat(stream.fileno())):
+                return None
+            key = stream.read(_ENV_KEY_BYTES + 1)
+        return key if len(key) == _ENV_KEY_BYTES else None
+    except (OSError, ValueError):
+        return None
+
+
+def _env_hmac(secret: bytes, purpose: bytes, value) -> str:
+    payload = json.dumps(value, sort_keys=True).encode(UTF8)
+    return hmac.digest(secret, purpose + b"\0" + payload, "sha256").hex()
+
+
+def _env_fingerprints(env: dict[str, str], secret: bytes) -> dict[str, str]:
+    return {name: _env_hmac(secret, b"variable", [name, value]) for name, value in env.items()}
+
+
+def _stored_env_fingerprints(state: Path, env_hash: str | None) -> dict | None:
+    env = _reuse_env()
+    if _reuse_part_hash(env) != env_hash or (secret := _verify_env_key(state, create=True)) is None:
+        return None
+    hashes = _env_fingerprints(env, secret)
+    return {"hashes": hashes, "tag": _env_hmac(secret, b"snapshot-v1", [env_hash, hashes])}
 
 
 def store_reuse(key: str, out: str, results: dict, sweep_results: dict | None = None):
@@ -3672,8 +4209,52 @@ def store_reuse(key: str, out: str, results: dict, sweep_results: dict | None = 
              "label": now(), "out": tail(out, 40), "results": results}
     if sweep_results is not None:
         entry["sweep_results"] = sweep_results
+    env = _stored_env_fingerprints(f.parent, entry["parts"].get("env"))
+    if env is not None:
+        entry[_ENV_DIAGNOSTICS] = env
     tmp.write_text(json.dumps(entry), encoding=UTF8)
     os.replace(tmp, f)
+
+
+def _changed_env_names(env_hash: str, old_env_hash, metadata) -> list[str] | None:
+    if not isinstance(metadata, dict) or not isinstance(old_env_hash, str) \
+            or not _DIAGNOSTIC_HASH.fullmatch(old_env_hash):
+        return None
+    hashes, tag = metadata.get("hashes"), metadata.get("tag")
+    if not isinstance(hashes, dict) or not isinstance(tag, str) or not _DIAGNOSTIC_HASH.fullmatch(tag) \
+            or not all(isinstance(name, str) and isinstance(value, str) and _DIAGNOSTIC_HASH.fullmatch(value)
+                       for name, value in hashes.items()):
+        return None
+    env = _reuse_env()
+    if _reuse_part_hash(env) != env_hash:
+        return None
+    try:
+        common = quiet_common()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    secret = _verify_env_key(common / STATE) if common is not None else None
+    if secret is None:
+        return None
+    if not hmac.compare_digest(tag, _env_hmac(secret, b"snapshot-v1", [old_env_hash, hashes])):
+        return None
+    current = _env_fingerprints(env, secret)
+    changed = sorted(name for name in hashes.keys() | current.keys() if hashes.get(name) != current.get(name))
+    return changed if changed and all(_PRINTABLE_ENV_NAME.fullmatch(name) for name in changed) else None
+
+
+def reuse_miss_details(key: str, entry: dict | None) -> tuple[list[str], list[str] | None]:
+    """Explain a key mismatch against one pre-run cache snapshot, without changing reuse eligibility."""
+    if not entry or entry.get("result") != "pass":
+        return [], None
+    old_parts = entry.get("parts")
+    current = LAST_REUSE_PARTS.get(key, {})
+    if not isinstance(old_parts, dict) or not old_parts:
+        return [], None
+    parts = [part for part in current if old_parts.get(part) != current[part]]
+    names = None
+    if "env" in parts:
+        names = _changed_env_names(current["env"], old_parts.get("env"), entry.get(_ENV_DIAGNOSTICS))
+    return parts, names
 
 
 def reuse_report(cfg: dict) -> str:
@@ -3685,27 +4266,27 @@ def reuse_report(cfg: dict) -> str:
         return "no cached pass"
     appr = latest("harness: plan-approved")
     key = reuse_key(cfg, probes(), rg_state, appr[1] if appr else "")
-    hit = load_reuse(key)
+    hit = load_reuse(key, entry=entry)
     if hit:
         return f"cached, key {key[:SHORT_KEY]} (passed {hit.get('label', '?')})"
-    old = entry.get("parts") if isinstance(entry.get("parts"), dict) else {}
-    now_parts = LAST_REUSE_PARTS.get(key, {})
-    changed = [p for p in now_parts if old and old.get(p) != now_parts[p]]
-    return f"stale (changed: {', '.join(changed) or 'unknown'}), stored key {entry['key'][:SHORT_KEY]}"
+    changed, names = reuse_miss_details(key, entry)
+    details = f"stale (changed: {', '.join(changed) or 'unknown'}), stored key {entry['key'][:SHORT_KEY]}"
+    return details + (f"; environment variables: {', '.join(names)}" if names else "")
 
 
-def verify_reuse_decision(key: str, fresh: bool) -> tuple[str, dict | None]:
+def verify_reuse_decision(key: str, fresh: bool, *, entry=_READ_REUSE_ENTRY) -> tuple[str, dict | None]:
     """The single point where verify decides to reuse a stored passing run. Returns ("bypass", None)
     when fresh; else ("hit", entry) if a stored run is reusable, ("miss", None) otherwise. Whatever rule
     decides reuse (today load_reuse), its outcome comes through here, so `metrics` sees every decision."""
     if fresh:
         return "bypass", None
-    entry = load_reuse(key)
+    entry = load_reuse(key) if entry is _READ_REUSE_ENTRY else load_reuse(key, entry=entry)
     return ("hit", entry) if entry else ("miss", None)
 
 
 VERIFY_ANCHOR = "verify-pass.json"   # file in the audit-trail commit tree that anchors a stored pass
 LAST_VERIFY: dict = {}               # filled by verify(): {"cache", "key", "label"} of its reuse decision
+LAST_REUSE_FAILURE: str | None = None  # reason the most recent anchored_hit() could not reuse a pass
 
 
 def reuse_digest(entry: dict) -> str:
@@ -3757,14 +4338,28 @@ def reuse_anchored(entry: dict) -> bool:
         return False
 
 
-def reuse_checks_sweeps(entry: dict | None, rg_state) -> dict | None:
-    """The stored pass `entry`, or None when it can't stand in for a run: the task has sweeps (in its red-gate
-    snapshot) but the entry has no per-test sweep results (stored before they were kept), so its sweeps can't
-    be checked one by one. The one rule for both verify and `anchored_hit()`, so they always agree."""
+def reuse_checks_sweeps(entry: dict | None, rg_state, *, stage: str = "Review") -> dict | None:
+    """The stored pass if its locked sweeps are covered through stage. PASS always needs Review coverage."""
     if not entry:
         return None
     rg = json.loads(state_file(rg_state, "redgate.json") or "{}") if rg_state else {}
-    if rg.get("sweeps") and not isinstance(entry.get("sweep_results"), dict):
+    results = entry.get("sweep_results")
+    if results is not None and (not isinstance(results, dict) or any(value != "passed" for value in results.values())):
+        return None
+    schedule = _staged_sweeps(None)
+    if schedule:
+        locked = json.loads(state_file(rg_state, SWEEPS_RECORD) or "{}") if rg_state else {}
+        pre = SWEEPS + "/"
+        globs = load_config()["test_globs"]
+        files = {path: src for path, src in locked.items() if path in (rg.get("sweeps") or {})
+                 and matches(path[len(pre):], globs)}
+        batches, problems = _sweep_batches(schedule, files)
+        if problems or any(_sweep_result_problems(br, sources, results or {}) for br, sources in batches.items()
+                           if stage == "Review" or schedule[br][0] == "Build"):
+            return None
+    elif rg.get("sweeps") and not results:
+        return None
+    if any((results or {}).get(name) != "passed" for name in rg.get("sweep_tests", [])):
         return None
     return entry
 
@@ -3772,15 +4367,35 @@ def reuse_checks_sweeps(entry: dict | None, rg_state) -> dict | None:
 def anchored_hit():
     """The stored verify pass that `verdict pass` would reuse now (same key, anchored in the audit trail), or
     None. Runs nothing."""
+    global LAST_REUSE_FAILURE
+    LAST_REUSE_FAILURE = None
     try:
         rg_ok, _, rg_state = redgate_state()
         if not rg_ok:
+            LAST_REUSE_FAILURE = "no prior passing run"
             return None
         appr = latest("harness: plan-approved")
-        _, entry = verify_reuse_decision(reuse_key(load_config(), probes(), rg_state, appr[1] if appr else ""), False)
-        entry = reuse_checks_sweeps(entry, rg_state)
-        return entry if entry and reuse_anchored(entry) else None
+        key = reuse_key(load_config(), probes(), rg_state, appr[1] if appr else "")
+        snapshot = stored_reuse()
+        _, entry = verify_reuse_decision(key, False, entry=snapshot)
+        if not entry:
+            if snapshot and snapshot.get("result") == "pass":
+                changed, names = reuse_miss_details(key, snapshot)
+                LAST_REUSE_FAILURE = f"stale (changed: {', '.join(changed) or 'unknown'})"
+                if names:
+                    LAST_REUSE_FAILURE += f"; environment variables: {', '.join(names)}"
+            else:
+                LAST_REUSE_FAILURE = "no prior passing run"
+            return None
+        if reuse_checks_sweeps(entry, rg_state, stage="Review") is None:
+            LAST_REUSE_FAILURE = "missing sweep evidence"
+            return None
+        if not reuse_anchored(entry):
+            LAST_REUSE_FAILURE = "anchor rejected"
+            return None
+        return entry
     except (Exception, SystemExit):  # noqa: BLE001 - no reusable pass
+        LAST_REUSE_FAILURE = "reuse evidence unavailable"
         return None
 
 
@@ -3802,6 +4417,8 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
     (info if ok else fails).append(f"Plan approval: {msg}")
     rg_ok, rg_msg, rg_state = redgate_state()
     (info if rg_ok else fails).append(f"Red gate: {rg_msg}")
+    schedule = _staged_sweeps(text)
+    stage = "Review" if get_status(text) == "Review" else "Build"
 
     appr = latest("harness: plan-approved")  # the code baseline for the scans below, even after config amendments
     cfg_row = effective_approved_row()        # the config to compare with: the latest amendment, else the approval
@@ -3811,7 +4428,7 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
         if approved_cfg != live_cfg:
             fails.append(f"Anti-gaming: {LIVE}/config.json changed after the plan was approved")
 
-    if rg_ok:
+    if rg_ok and ok:
         rg_sha = snap_of(rg_state)
         # 1. test integrity: red-gate tests and protected files byte-identical
         rg_blobs = {}  # path -> blob id at the red gate (-z: paths are never quoted)
@@ -3864,19 +4481,55 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
             elif now_sweeps[f] != rg_sweeps[f]:
                 fails.append(f"Anti-gaming: sweep file modified after red gate: {f}")
         sweeps = [f for f in task_sweep_files(cfg) if f in rg_sweeps]
+        batches = {}
+        sweep_problems = []
+        if schedule:
+            locked = json.loads(state_file(rg_state, SWEEPS_RECORD) or "{}")
+            batches, sweep_problems = _sweep_batches(schedule, {f: locked[f] for f in sweeps if f in locked})
+            fails.extend(f"Sweep plan: {problem}" for problem in sweep_problems)
+            deferred = [br for br in schedule if stage == "Build" and schedule[br][0] == "Review"]
+            if deferred:
+                info.append(f"Task sweeps scheduled for Review: {', '.join(deferred)}")
 
         # 2. green: full suite passes and every red-gate test now passes. A fully passing run of the
         #    suite and the probes on exactly this code is reused for a while (see reuse_key).
         saved = probes()
         key = reuse_key(cfg, saved, rg_state, appr[1] if appr else "")
-        cache, hit = verify_reuse_decision(key, fresh)
-        if hit and require_anchor and not reuse_anchored(hit):  # downgrade only: an unanchored hit runs
+        reuse_snapshot = None if fresh else stored_reuse()
+        cache, hit = verify_reuse_decision(key, fresh, entry=reuse_snapshot)
+        reuse_reason = "fresh bypass" if cache == "bypass" else None
+        if cache == "miss":
+            if reuse_snapshot and reuse_snapshot.get("result") == "pass":
+                changed, names = reuse_miss_details(key, reuse_snapshot)
+                reuse_reason = f"stale (changed: {', '.join(changed) or 'unknown'})"
+                if names:
+                    reuse_reason += f"; environment variables: {', '.join(names)}"
+            else:
+                reuse_reason = "no prior passing run"
+        # Completing Review evidence writes a new anchor. Only extend suite and probe evidence that
+        # already had a trusted anchor, or run those checks again before anchoring the combined pass.
+        if hit and (require_anchor or (schedule and stage == "Review")) and not reuse_anchored(hit):
             cache, hit = "miss", None
-        if hit and not reuse_checks_sweeps(hit, rg_state):
+            reuse_reason = "anchor rejected"
+        if hit and not reuse_checks_sweeps(hit, rg_state, stage="Build"):
             cache, hit = "miss", None  # stored before sweep results were kept: they can't be checked, so run
-        LAST_VERIFY.update(cache=cache, key=key, label=hit.get("label", "?") if hit else None)
-        gate = "review" if get_status(text) == "Review" else "verify"
+            reuse_reason = "missing sweep evidence"
+        if hit and _SWEEP_POLICY in block("test-strategy", text) and in_suite_rules(text):
+            # The cache stores JUnit identities, not its optional `file` attributes. Reuse only when each
+            # planned in-suite result's classname still identifies its source; otherwise run the suite again.
+            LAST_FILES.clear()
+            task_sources = {f: (ROOT / f).read_text(encoding=UTF8, errors="ignore")
+                            for f in task_test_files(cfg) if (ROOT / f).is_file()}
+            if _in_suite_result_problems(text, task_sources, hit.get("results") or {}):
+                cache, hit = "miss", None
+                reuse_reason = "missing or stale in-suite evidence"
+        if reuse_reason:
+            print(f"Verification reuse: {reuse_reason}", flush=True)
+        LAST_VERIFY.update(cache=cache, key=key, label=hit.get("label", "?") if hit else None,
+                           reason=reuse_reason)
+        gate = "review" if stage == "Review" else "verify"
         reused, sweep_rc, leaked, sresults = "", 0, [], {}
+        ran_sweep = False
         if hit:
             with base_lock():
                 restore_aside()  # what a run would have done: put back copies a killed run left aside
@@ -3884,6 +4537,7 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
             sresults = dict(hit.get("sweep_results") or {})
             LAST_RESULTS.clear()
             LAST_RESULTS.update(results)
+            LAST_FILES.clear()  # reuse entries carry test identities, not junit file provenance
             probe_runs = [(p, 0, "") for p in saved]
             reused = f"; cached, key {key[:SHORT_KEY]}, passed {hit.get('label', '?')}; `verify --fresh` re-runs"
             record_suite_run(gate, duration_s=0, result="pass", cache="hit", key=key)
@@ -3895,7 +4549,7 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
                     leaked = suite_ran_sweeps(results)
                     probe_runs = run_probes(saved)
                     run["rc"] = rc
-                if sweeps:  # their own pass, after the regression suite; their results stay apart
+                if sweeps and not schedule:  # legacy sweeps keep their own pass and locked IDs
                     src, sout, sresults = run_sweeps(cfg, gate, sweeps, cache, key)
                     sweep_rc = src
                     if src:
@@ -3906,8 +4560,31 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
             for label, n in LEFTOVERS:
                 warns.append(f"Suite cleanup: {label} left {n} entries in its temp folder (more than "
                              f"{LEFTOVER_LIMIT}); the suite's own clean-up looks broken")
+        if schedule and not sweep_problems and rg_sweeps == now_sweeps:
+            for br, sources in batches.items():
+                planned_stage, budget = schedule[br]
+                if stage == "Build" and planned_stage == "Review":
+                    continue
+                if not _sweep_result_problems(br, sources, sresults):
+                    info.append(f"Task sweep: {br} passed (reused verification evidence)")
+                    continue
+                ran_sweep = True
+                try:
+                    src, sout, outcomes = run_sweeps(cfg, gate, list(sources), cache, key, budget=budget)
+                except SuiteTimeout:
+                    sweep_rc = 124
+                    fails.append(f"Task sweep: {br} timed out after {budget} s in {stage}")
+                    continue
+                problems = _sweep_result_problems(br, sources, outcomes)
+                if src or problems or any(o != "passed" for o in outcomes.values()) or sresults.keys() & outcomes.keys():
+                    sweep_rc = src or 1
+                    details = "\n".join(problems) or tail(sout) or "duplicate or non-passing test results"
+                    fails.append(f"Task sweep: {br} failed in {stage} (exit {src})\n```\n{details}\n```")
+                else:
+                    sresults.update(outcomes)
+                    info.append(f"Task sweep: {br} passed in {stage} ({len(outcomes)} test(s), {budget} s budget)")
         TEL["reused"] = bool(hit)
-        green = rc == 0 and sweep_rc == 0 and not leaked
+        green = rc == 0 and sweep_rc == 0 and not leaked and not sweep_problems and rg_sweeps == now_sweeps
         if leaked:
             fails.append("Sweep isolation: " + sweep_leak_message(leaked))
         if rc != 0:
@@ -3931,6 +4608,13 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
                 elif outcome != "passed":
                     green = False
                     fails.append(f"Green gate: {what} is {outcome}: {name}")
+        if _SWEEP_POLICY in block("test-strategy", text):
+            task_sources = {f: (ROOT / f).read_text(encoding=UTF8, errors="ignore")
+                            for f in task_test_files(cfg) if (ROOT / f).is_file()}
+            in_suite_problems = _in_suite_result_problems(text, task_sources, results)
+            if in_suite_problems:
+                green = False
+                fails.extend(f"Green gate: in-suite sweep: {problem}" for problem in in_suite_problems)
         # the sweep channel gets the same per-test checks, against its own results (a sweep that skips or
         # stops running exits 0, so the exit code alone can't tell)
         sweeps_ok = not sweep_rc
@@ -3940,7 +4624,7 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
                 green = sweeps_ok = False
                 fails.append(f"Green gate: red-gate test no longer runs: {name}" if outcome is None
                              else f"Green gate: red-gate test is {outcome}: {name}")
-        if sweeps and sweeps_ok:
+        if sweeps and not schedule and sweeps_ok:
             info.append(f"Task sweeps: all {len(sweeps)} file(s) pass{reused}")
 
         # 2b. saved probes: every sweep a reviewer saved still passes (run from the audit-trail copy)
@@ -3959,14 +4643,14 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
                 fails.append(f"Saved probe: {p.get('id', '?')} was promoted, but {why}. Restore it, or promote "
                              "the probe to another test (`light-harness probe promote`)")
         TEL.update(probes=len(saved), probes_failing=len(failing))
-        if not hit:
+        if not hit or ran_sweep:
             # Store only a fully passing run, and only if the key is the same after the run as before it
             # (this catches code left changed by the run; a swap that is undone before the run ends can
             # still store a pass, and `verdict pass` trusts it like any other). The stored pass is anchored
             # in the audit trail, and `verdict pass` reuses only an anchored one, so a cache file written by
             # other means can't pass the final gate. Any other real run drops the stored one, so a failing
             # `verify --fresh` is never followed by a reused pass.
-            sweep_results = sresults if sweeps else None
+            sweep_results = sresults if sresults or (sweeps and not schedule) else None
             if green and not failing and reuse_key(cfg, probes(), rg_state, appr[1] if appr else "") == key:
                 store_reuse(key, out, results, sweep_results)
                 anchor_reuse(key, results, sweep_results)
@@ -4034,7 +4718,7 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
                 fails.append(f"Anti-drift: {f} changed but is outside §8.1 scope and not declared in §10.3")
 
     # 5. traceability: every AC exercised by this task's tests (earlier tasks may reuse AC ids), and
-    #    every rule over an input space swept by a [sweep]-tagged test
+    #    each planned sweep has a tagged test
     texts = {f: (ROOT / f).read_text(encoding=UTF8, errors="ignore")
              for f in task_test_files(cfg) if (ROOT / f).is_file()}
     sweep_texts = [(ROOT / f).read_text(encoding=UTF8, errors="ignore")
@@ -4046,12 +4730,13 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
     else:
         info.append(f"Traceability: all {len(acs(text))} ACs referenced by this task's tests")
     specs = rule_specs(text)
-    swept = [b for b, s in specs.items() if s["kind"] in SPACE_KINDS]
-    for b in missing_sweeps(text, alltests):
+    swept = [b for b, s in specs.items() if s["kind"] in SPACE_KINDS and sweep_entries(text, b)]
+    unswept = missing_sweeps(text, alltests, tracked_text="\n".join(texts.values()))
+    for b in unswept:
         fails.append(f"Traceability: {b} [{specs[b]['kind']}] has no generated sweep test tagged `{b} [sweep]` "
                      "in this task's tests")
-    if swept and not missing_sweeps(text, alltests):
-        info.append(f"Traceability: {', '.join(swept)} swept by [sweep]-tagged tests")
+    if swept and not unswept:
+        info.append(f"Traceability: {', '.join(swept)} covered by [sweep]-tagged tests")
     if task_level(text) == "small":  # #22: no multi-megabyte goldens on a small task, tracked or in the sweep
         for f, n in oversized_test_files(task_test_files(cfg) + _sweep_dir_files()):  # folder (#37 puts them there)
             fails.append(f"Golden size: {f} is {human_size(n)} ({n:,} bytes); a small task allows test files up to "
@@ -4601,7 +5286,10 @@ def cmd_status(args):
         return
     text = contract()
     st = get_status(text)
-    ok, msg, _ = approval_state(text)
+    try:
+        ok, msg, _ = approval_state(text, check_config=st == "Plan")
+    except Exception as e:  # noqa: BLE001 - status should explain unavailable approval state, not crash
+        ok, msg = False, f"approval state unavailable ({type(e).__name__}); re-approval required"
     rg_ok, rg_msg, _ = redgate_state()
     nxt = {"Draft": "/task-init", "Initialize": "/task-plan",
            "Plan": "human approval, then /task-implement" if not ok else "/task-implement",
@@ -4613,7 +5301,11 @@ def cmd_status(args):
     print(f"Task:      {slug} (folder {ROOT}, branch {TASK_PREFIX}{slug})")
     if base:
         print(f"Base:      {snap_of(base[1])[:8]} {base[2].removeprefix('harness: ')}")
-    swept = [f"{b} [{s['kind']}]" for b, s in rule_specs(text).items() if s["kind"] in SPACE_KINDS]
+    schedule = _staged_sweeps(text)
+    routine = in_suite_rules(text) if _SWEEP_POLICY in block("test-strategy", text) else set()
+    swept = [f"{b} [{s['kind']}]" for b, s in rule_specs(text).items()
+             if s["kind"] in SPACE_KINDS and b not in schedule and b not in routine and sweep_entries(text, b)]
+    staged = [f"{br} ({stage}, {budget} s)" for br, (stage, budget) in schedule.items()]
     amended = effective_approved_row() if ok else None
     amended = amended if amended and amended[2].startswith(AMEND_EVENT) else None
     try:
@@ -4628,6 +5320,7 @@ def cmd_status(args):
           + f"ACs:       {', '.join(acs(text)) or 'none'}\n"
           + (f"Sweeps:    {', '.join(swept)} (each needs an independent sweep; sweepers run one at a time, "
              "through `light-harness sweep-run`)\n" if swept else "")
+          + (f"Planned sweeps: {', '.join(staged)}\n" if staged else "")
           + f"Contract:  {CONTRACT}\nNext:      {nxt}")
 
 
@@ -4686,6 +5379,10 @@ def cmd_check(args):
 
 def cmd_set_status(args):
     target = args.status
+    if target == "Build":
+        with _approval_lock():
+            _enter_build(args.note or "")
+        return
     text = contract()
     cur = get_status(text)
     if target in ("Done", "Rework"):
@@ -4696,11 +5393,6 @@ def cmd_set_status(args):
         probs = check_init(text)
     elif target == "Plan":
         probs = check_plan(text)
-    elif target == "Build":
-        ok, msg, _ = approval_state(text)
-        probs = [] if ok else [msg]
-        if ok and cur == "Plan":
-            ensure_baseline()
     elif target == "Review":
         probs = [] if verify() else ["verification failed (see report above)"]
     else:
@@ -4723,16 +5415,76 @@ def cmd_set_status(args):
     print(f"✓ Status: {cur} → {target}")
 
 
+def _approval_lock(slug: str | None = None):
+    return _os_lock(state_dir() / "approvals" / f"{state_ref(slug).removeprefix(REF_TASKS)}.lock")
+
+
+def _enter_build(note: str):
+    text = contract()
+    cur = get_status(text)
+    if "Build" not in TRANSITIONS.get(cur, set()):
+        die(f"illegal transition {cur} → Build. Allowed: {sorted(TRANSITIONS.get(cur, set())) or 'verdict only'}")
+    ok, msg, _ = approval_state(text, check_config=True)
+    if ok and cur == "Plan":
+        ensure_baseline()
+        text = contract()
+        if get_status(text) != cur:
+            ok, msg = False, "status changed while preparing Build; run `set-status Build` again"
+        else:
+            ok, msg, _ = approval_state(text, check_config=True)
+    TEL.update(**{"from": cur}, problems=int(not ok))
+    if not ok:
+        TEL["reason"] = msg[:200]
+        die(f"gate not satisfied:\n  - {msg}")
+    write_status("Build", note)
+    print(f"✓ Status: {cur} → Build")
+
+
+def _approval_config_text() -> str | None:
+    try:
+        return CONFIG.read_bytes().decode(UTF8)
+    except FileNotFoundError:
+        return None
+
+
+def _with_approval_note(text: str, note: str, status_entry: str | None = None) -> str:
+    plan_end = block_span(text, "plan").end()
+    metadata = text[plan_end:]
+    updates = {"approval": note}
+    if status_entry is not None:
+        log = block("status-log", metadata).rstrip()
+        updates["status-log"] = f"{log}\n{status_entry}" if log else status_entry
+    for key, body in updates.items():
+        m = block_span(metadata, key)
+        if not m:
+            die(f"contract.md is missing the harness:{key} block")
+        metadata = metadata[:m.start(1)] + body + "\n" + metadata[m.end(1):]
+    return text[:plan_end] + metadata
+
+
 def cmd_approve(args):
     require_human("approve")
+    slug = task_slug()
+    ref = state_ref(slug)
+    previous = ref_sha(ref)
     text = contract()
     if get_status(text) != "Plan":
         die(f"status is {get_status(text)}; approval happens in Plan")
-    probs = check_plan(text)
+    config = _approval_config_text()
+    try:
+        cfg = json.loads(config) if config is not None else {}
+    except ValueError:
+        die(f"{LIVE}/config.json is not valid JSON")
+    if not isinstance(cfg, dict):
+        die(f"{LIVE}/config.json is not a JSON object")
+    captured_effective_cfg = {**DEFAULT_CONFIG, **cfg}
+    probs = check_plan(text, cfg=captured_effective_cfg)
     if probs:
         die("plan is incomplete:\n  - " + "\n  - ".join(probs))
     h = plan_hash(text)
-    print(f"Plan hash {h}\nLevel: {task_level(text)}\nScope: {', '.join(scope_globs(text))}\n"
+    config_label = (f"Config hash {hashlib.sha256(config.encode(UTF8)).hexdigest()[:16]} ({LIVE}/config.json)"
+                    if config is not None else "Config: defaults (no config.json)")
+    print(f"Plan hash {h}\n{config_label}\nLevel: {task_level(text)}\nScope: {', '.join(scope_globs(text))}\n"
           f"Steps: {len(list_items('steps', text))}  Risks: {len(table_rows('risks', text))}  "
           f"ACs: {', '.join(acs(text))}\n")
     mach = approved_machinery(text)
@@ -4743,10 +5495,38 @@ def cmd_approve(args):
                         + "\n" for g in mach))
     if input(f'Type APPROVE to approve this plan as "{args.name}": ').strip() != "APPROVE":
         die("not approved")
-    set_block("approval", f"**Approved by:** {args.name}  \n**When:** {now()}  \n**Plan hash:** `{h}`\n\n"
-                          f"_Editing §1–§8 after this point invalidates the approval._")
-    write_status("Plan", f"approved by {args.name}")
-    record(f"harness: plan-approved by {args.name} [plan:{h}]")
+
+    stale = "approval prompt is stale; reopen approval by running `approve` again in Plan"
+    plan = block("plan", text)
+    status_log = block("status-log", text[block_span(text, "plan").end():])
+
+    def confirm_current() -> str:
+        if task_slug() != slug or ref_sha(ref) != previous:
+            die(stale)
+        try:
+            current = CONTRACT.read_text(encoding=UTF8)
+            current_config = _approval_config_text()
+        except (OSError, UnicodeError):
+            die(stale)
+        plan_region = block_span(current, "plan")
+        if (get_status(current) != "Plan" or not plan_region or plan_region.group(1) != plan
+                or block("status-log", current[plan_region.end():]) != status_log or current_config != config):
+            die(stale)
+        return current
+
+    with _approval_lock(slug):
+        current = confirm_current()
+        when = now()
+        note = (f"**Approved by:** {args.name}  \n**When:** {when}  \n**Plan hash:** `{h}`\n\n"
+                "_Editing §1–§8 after this point invalidates the approval._")
+        approved = _with_approval_note(current, note, f"- {when}: Plan → Plan (approved by {args.name})")
+
+        def check_current():
+            if confirm_current() != current:
+                die(stale)
+
+        record(f"harness: plan-approved by {args.name} [plan:{h}]",
+               {"contract.md": approved, "config.json": config}, slug=slug, before_publish=check_current)
     TEL.update(wait_s=plan_wait())
     print(f"✓ Plan approved by {args.name}. Next: /task-implement")
 
@@ -5015,6 +5795,9 @@ def cmd_amend_config(args):
             die(f"{label} must not be empty")
         if re.search(r"[\r\n]|<!--|-->", v):
             die(f"{label} must be one line, without `<!--` or `-->`")
+    slug = task_slug()
+    ref = state_ref(slug)
+    previous = ref_sha(ref)
     text = contract()
     st = get_status(text)
     if st == "Plan":
@@ -5055,14 +5838,23 @@ def cmd_amend_config(args):
     when = now()
     meta = {"name": args.name, "reason": args.reason, "when": when, "changes": res["changes"],
             "raised_timeouts": res["raised"]}
-    note = block("approval").rstrip()
-    set_block("approval", note + f"\n\n**Config amended** by {args.name} at {when}: {summary} — {args.reason}")
-    try:
-        record(f"{AMEND_EVENT} by {args.name}: {summary} — {args.reason}",
-               {"config.json": raw, "config-amend.json": json.dumps(meta, indent=2) + "\n"})
-    except BaseException:
-        set_block("approval", note)  # no audit event, so no note in the contract either
-        raise
+    audited = state_file(eff[1], "contract.md")
+    plan_region = block_span(audited, "plan")
+    note = block("approval", audited[plan_region.end():] if plan_region else audited).rstrip()
+    note = f"{note}\n\n**Config amended** by {args.name} at {when}: {summary} — {args.reason}"
+
+    def check_current() -> str:
+        if task_slug() != slug or ref_sha(ref) != previous:
+            die("the task audit trail changed; run amend-config again")
+        current = contract()
+        if get_status(current) != st or block("plan", current) != block("plan", text):
+            die("the task stage or plan changed; run amend-config again")
+        return current
+
+    snapshot_text = _with_approval_note(check_current(), note)
+    record(f"{AMEND_EVENT} by {args.name}: {summary} — {args.reason}",
+           {"contract.md": snapshot_text, "config.json": raw, "config-amend.json": json.dumps(meta, indent=2) + "\n"},
+           slug=slug, before_publish=check_current)
     TEL.update(changes=len(res["changes"]), raised=len(res["raised"]))
     print("✓ Config amended. The plan approval and the red gate still hold; run `verify`.")
 
@@ -5162,6 +5954,13 @@ def cmd_redgate(args):
         except UnicodeDecodeError:
             die(f"{f} isn't UTF-8 text; keep the sweep folder to text files")
     tracked = {f: (ROOT / f).read_text(encoding=UTF8, errors="ignore") for f in mine if (ROOT / f).is_file()}
+    schedule = _staged_sweeps(text)
+    if schedule:
+        _, problems = _sweep_batches(schedule, {f: sweep_texts[f] for f in sweeps})
+        if problems:
+            die("Sweep plan: " + "\n".join(problems))
+    elif snap and not any(sweep_entries(text, br) and br not in in_suite_rules(text) for br in rule_specs(text)):
+        die("Sweep plan: task sweep files require an approved exploratory [sweep] entry in §8.4")
     alltests = "\n".join(list(tracked.values()) + [sweep_texts[f] for f in sweeps])
     missing = [a for a in acs(text) if not re.search(rf"\b{a}\b", "\n".join(tracked.values()))]
     if missing:
@@ -5175,12 +5974,12 @@ def cmd_redgate(args):
             + f". Move the sweep there; or, for a cheap sweep the plan keeps in the suite, mark its §8.4 entry "
             f"`BR-n [sweep] {IN_SUITE}` during /light-harness:task-plan (before approval).")
     specs = rule_specs(text)
-    unswept = missing_sweeps(text, alltests)
+    unswept = missing_sweeps(text, alltests, tracked_text="\n".join(tracked.values()))
     if unswept:
-        die("these rules hold for every input, but this task's tests have no generated sweep for them: "
+        die("these approved sweep rules have no generated sweep in this task's tests: "
             + ", ".join(f"{b} [{specs[b]['kind']}]" for b in unswept)
             + ". Write the sweep from the §8.4 entry and tag it with `BR-n [sweep]` in its docstring or title.")
-    preserve = [b for b, s in specs.items() if s["kind"] == "Preservation"]
+    preserve = [b for b, s in specs.items() if s["kind"] == "Preservation" and sweep_entries(text, b)]
     # With test_cmd_files, only this task's test files run (#31): its code files, not data files such as
     # fixtures under tests/. verify still runs the whole suite. Without a recorded baseline the red gate
     # can't tell existing tests from new ones in a changed file, so it runs the whole suite as before.
@@ -5206,7 +6005,7 @@ def cmd_redgate(args):
     if leaked:
         die("Sweep isolation: " + sweep_leak_message(leaked))
     sresults = {}
-    if sweeps:  # their own pass, after the regression suite; their results stay apart from the suite's
+    if sweeps and not schedule:  # existing approvals keep the red-gate sweep pass
         src, sout, sresults = run_sweeps(cfg, "redgate", sweeps)
         if not sresults and (src == 0 or src in cfg["red_exit_codes"]):
             die(f"the sweep pass (exit {src}) wrote no junit results for its {len(sweeps)} file(s), so its tests "
@@ -5263,7 +6062,7 @@ def cmd_redgate(args):
         meta.update(mode="scoped", files=run_files)
     if snap:
         meta["sweeps"] = snap
-    if sweeps:  # checked one by one at verify, apart from `tests`
+    if sresults:  # checked one by one at verify, apart from `tests`
         meta["sweep_tests"] = sorted(sresults)
     if existing_skipped:  # verify lets them keep skipping
         meta["existing_skipped"] = existing_skipped
@@ -5310,39 +6109,61 @@ def cmd_verdict(args):
     text = contract()
     if get_status(text) != "Review":
         die(f"status is {get_status(text)}; verdicts are recorded in Review")
-    rows = table_rows("issues", text)
+    rows = issue_rows(text)
     round_ = review_round(text)
-    unresolved, blocking, illegal, fus = [], [], [], []
+    approval_sha, approved = review_approval()
+    rules, approved_acs = rule_specs(approved), set(acs(approved))
+    scope_approved = finding_schema_approved(approved)
+    audit = harness_log()
+    previously_blocking = prior_blocking_findings(audit)
+    accepted = accepted_follow_ups(audit) if follow_ups(rows) else {}
+    unresolved, blocking, protected, illegal, fus, pending = [], [], [], [], [], []
+    seen = set()
     for r in rows:
-        r += [""] * (6 - len(r))
-        iid, sev, st = r[0], r[1].lower(), r[2].lower()
+        iid, severity, status = r["id"], r["severity"], r["status"]
+        sev, st = severity.lower(), status.lower()
         fu = is_follow_up(st)
+        fields = finding_fields(r)
+        scope_blocking = finding_blocks(fields)
+        if iid.upper() in seen:
+            illegal.append(f"{iid}: duplicate finding ID")
+        seen.add(iid.upper())
         if sev not in ("critical", "high", "medium", "low"):
-            illegal.append(f"{iid}: unknown severity '{r[1]}'")
+            illegal.append(f"{iid}: unknown severity '{severity}'")
         if st not in ("open", "fixed", "resolved", "won't fix", "wont fix") and not fu:
-            illegal.append(f"{iid}: unknown status '{r[2]}'")
+            illegal.append(f"{iid}: unknown status '{status}'")
         if st.startswith("won") and sev != "low":
             illegal.append(f"{iid}: Won't fix is only allowed for Low severity")
         if fu and round_ < FOLLOW_UP_ROUND:
             illegal.append(f"{iid}: Follow-up is allowed from review round {FOLLOW_UP_ROUND} (this is round {round_})")
+        illegal.extend(f"{iid}: {p}" for p in finding_problems(r, fields, rules, approved_acs,
+                                                              require_evidence=scope_approved))
+        if iid.upper() in previously_blocking and not scope_blocking:
+            illegal.append(f"{iid}: retain the earlier blocking scope or impact when recording its resolution")
+        if scope_blocking and (fu or st.startswith("won")):
+            illegal.append(f"{iid}: blocking scope or impact must be resolved in Review")
         if sev in BLOCKING_SEVERITIES:  # #22: severity follows the failure direction
-            d = issue_direction(dict(enumerate(r)))
+            d = issue_direction(r)
             if d == "more work":
-                illegal.append(f"{iid}: a {r[1]} issue with Direction: more work must be Low")
+                illegal.append(f"{iid}: a {severity} issue with Direction: more work must be Low")
             elif d is None:
-                illegal.append(f"{iid}: a {r[1]} issue must state its failure direction (Direction: wrong result, "
+                illegal.append(f"{iid}: a {severity} issue must state its failure direction (Direction: wrong result, "
                                "or Direction: more work and Low)")
         if fu:
-            fus.append(iid)  # recorded for a follow-up issue; never blocks, never "unresolved"
+            if approval_sha and accepted.get(iid) == follow_up_key(approval_sha, round_, r):
+                fus.append(iid)
+            else:
+                pending.append(iid)
         elif st != "resolved" and not st.startswith("won"):
             unresolved.append(iid)
             if sev in BLOCKING_SEVERITIES:
-                blocking.append(f"{iid} ({r[1]}, {r[2]})")
-        elif st.startswith("won") and sev in BLOCKING_SEVERITIES:
-            blocking.append(f"{iid} ({r[1]}, {r[2]})")
-    TEL.update(issues=dict(collections.Counter(r[1].strip().lower() or "?" for r in rows)),
-               unresolved=len(unresolved), blocking=len(blocking),
-               same_class_reopened=same_class_reopened(issue_rounds(task_slug()) + [issue_rows(text)]))
+                blocking.append(f"{iid} ({severity}, {status})")
+            elif scope_blocking:
+                protected.append(iid)
+    illegal.extend(f"{iid}: earlier blocking finding is missing from §11.2" for iid in sorted(previously_blocking - seen))
+    TEL.update(issues=dict(collections.Counter(r["severity"].lower() or "?" for r in rows)),
+               unresolved=len(unresolved), blocking=len(blocking) + len(protected),
+               same_class_reopened=same_class_reopened(issue_rounds(task_slug()) + [rows]))
     if illegal:
         die("issues table invalid:\n  - " + "\n  - ".join(illegal))
 
@@ -5351,6 +6172,10 @@ def cmd_verdict(args):
         problems = []
         if blocking:
             problems.append("unresolved Critical/High/Medium issues: " + ", ".join(blocking))
+        if protected:
+            problems.append("unresolved findings with blocking scope or impact: " + ", ".join(protected))
+        if pending:
+            problems.append("follow-ups need human acceptance for this approval, round and finding: " + ", ".join(pending))
         checked = set(re.findall(r"-\s*\[[xX]\]\s*(AC-\d+)", block("ac-check", text)))
         unchecked = [a for a in acs(text) if a not in checked]
         if unchecked:
@@ -5372,9 +6197,7 @@ def cmd_verdict(args):
         # tree, or is refused, so nothing heavy runs after the review. `--fresh` is the explicit opt-in to
         # running the suite here.
         if not args.fresh and anchored_hit() is None:
-            why = reuse_report(load_config())
-            if why.startswith("cached"):
-                why = "the stored pass isn't anchored in the audit trail"
+            why = LAST_REUSE_FAILURE or reuse_report(load_config())
             die("PASS refused: there is no passing `light-harness verify` on exactly this tree and configuration "
                 f"({why}), so the review didn't see what would be passed. Nothing was run. Re-run "
                 "`light-harness verify`, have the reviewer review again, then record the verdict "
@@ -5383,6 +6206,10 @@ def cmd_verdict(args):
         # in the audit trail (so a cache file written by other means runs fresh); `--fresh` always runs
         if not verify(fresh=args.fresh, require_anchor=True):
             die("PASS refused: verification fails on the current tree")
+        current = contract()
+        if (get_status(current) != "Review" or review_round(current) != round_ or issue_rows(current) != rows
+                or plan_hash(current) != plan_hash(text) or (fus and review_approval()[0] != approval_sha)):
+            die("PASS refused: the reviewed findings or approval changed; run verdict again")
         # Everything passing now is the baseline for the next task built on this one
         extra = {"baseline.json": baseline_json(f"verdict pass ({task_slug()})")[0]}
     elif not unresolved:
@@ -5405,7 +6232,7 @@ def cmd_verdict(args):
     if fus and args.result == "pass":
         slug = task_slug()
         items = []
-        for fr in follow_ups(issue_rows(text)):
+        for fr in follow_ups(rows):
             items.append(f"- {fr['id']} ({fr.get('severity', '')}, {issue_direction(fr) or '-'}, {fr.get('area', '')}): "
                          f"{fr.get('description', '')}\n```sh\n{gh_issue_command(slug, round_, fr)}\n```")
         follow = ("**Follow-ups** (not blocking; create each with the command below)\n" + "\n".join(items))
@@ -5503,8 +6330,8 @@ def cmd_telemetry(args):
 
 # Commands whose outcome is a telemetry event: gates, stage moves and task lifecycle
 TRACKED = {"check", "set-status", "approve", "unlock-tests", "amend-config", "redgate", "verify", "verdict",
-           "start-task", "finish-task", "telemetry", "probe"}
-HUMAN_ONLY = {"approve", "unlock-tests", "amend-config", "telemetry"}
+           "start-task", "finish-task", "telemetry", "probe", "accept-follow-up"}
+HUMAN_ONLY = {"approve", "unlock-tests", "amend-config", "telemetry", "accept-follow-up"}
 
 
 def run_tracked(args):
@@ -5567,6 +6394,10 @@ def main():
     s.add_argument("--fresh", action="store_true",
                    help="run the suite and the probes even if the stored verify pass can be reused")
     s.set_defaults(f=cmd_verdict)
+    s = sub.add_parser("accept-follow-up", help="HUMAN ONLY: accept a benign out-of-scope review finding")
+    s.add_argument("id", metavar="RV-n")
+    s.add_argument("--name", required=True); s.add_argument("--reason", required=True)
+    s.set_defaults(f=cmd_accept_follow_up)
     s = sub.add_parser("start-task", help="start a task in its own worktree and branch (run in the main checkout)")
     s.add_argument("name"); s.add_argument("--from", dest="from_ref", metavar="REF",
                                            help="build on a finished task (its name or done/<name>), a branch or a commit")
