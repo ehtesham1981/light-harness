@@ -406,8 +406,10 @@ def test_ac6_single_decision_point_verdict():
     assert len(ifs) == 1, "reuse_anchored isn't called in an `if` test in verify"
     node = ifs[0]
     assert "require_anchor" in _names(node.test), ast.dump(node.test)
-    assert not node.orelse and len(node.body) == 1, "the anchor branch does more than downgrade"
+    assert not node.orelse and len(node.body) == 2, "the anchor branch must downgrade and record its diagnostic"
     assert ast.dump(node.body[0]) == ast.dump(ast.parse('cache, hit = "miss", None').body[0]), ast.dump(node.body[0])
+    assert ast.dump(node.body[1]) == ast.dump(ast.parse('reuse_reason = "anchor rejected"').body[0]), \
+        ast.dump(node.body[1])
 
     assert len(_calls_to(tree, "anchor_reuse")) == 1 and len(_calls_to(v, "anchor_reuse")) == 1
     bodies = [getattr(n, f) for n in ast.walk(v) for f in ("body", "orelse") if isinstance(getattr(n, f, None), list)]

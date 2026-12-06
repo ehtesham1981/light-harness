@@ -214,7 +214,7 @@ ok  $H verify $X
 ok  $H set-status Review $X
 edit "$C" "|----|----------|--------|------|-------|-------------|------------------|
 " "|----|----------|--------|------|-------|-------------|------------------|
-| RV-1 | Medium | Open | src | missing mitigation: R-1 | R-1 mitigation missing; Direction: wrong result | R-1 |
+| RV-1 | Medium | Open | src | missing mitigation: R-1 | R-1 mitigation missing; Scope: supported; Impact: contract violation; Direction: wrong result | Plan |
 " "- [ ] AC-1" "- [x] AC-1
 - [x] AC-2"
 nok $H verdict pass $X                           # open Medium blocks
@@ -574,7 +574,7 @@ ok  $H set-status Review --task epsilon
 check '[ "$(hook "$N" "$(file_json Edit "$N" "$T/epsilon/.claude/agents/helper.md")")" = 2 ]' "guard allowed an agent edit during Review"
 edit "$K" "|----|----------|--------|------|-------|-------------|------------------|
 " "|----|----------|--------|------|-------|-------------|------------------|
-| RV-1 | Medium | Open | src | - | needs a fix; Direction: wrong result | R-1 |
+| RV-1 | Medium | Open | src | - | needs a fix; Scope: supported; Impact: contract violation; Direction: wrong result | Plan |
 "
 ok  $H verdict fail --task epsilon
 check '[ "$(hook "$N" "$(file_json Edit "$N" "$T/epsilon/.claude/agents/helper.md")")" = 0 ]' "guard blocked a listed agent edit in Rework"
@@ -588,6 +588,7 @@ c = """<!-- harness:plan -->
 <!-- harness:rules -->
 - BR-1: plain rule, every input keeps its outcome
 - BR-2 [Preservation]: keeps outcomes
+  - Otherwise: keep the base result when the input cannot be classified
   - Input space: a × b
   - Oracle: base commit
   - Unacceptable failure direction: allowed now, blocked before
@@ -597,10 +598,15 @@ c = """<!-- harness:plan -->
 - BR-11 [Nonsense]: what
 <!-- /harness:rules -->
 <!-- harness:test-strategy -->
+<!-- sweep-policy: opt-in -->
 - AC-1 → tests/t.py
   - BR-2 [sweep] tests/t.py::test_sweep
     - generator: full cross product
     - oracle: golden file from the base commit
+    - Supported inputs: a × b
+    - Fallback: keep the base result
+    - Stage: Build
+    - Budget (seconds): 30
 - BR-10 [sweep] tests/u.py, generator: random seed 7 (no oracle named)
 <!-- /harness:test-strategy -->
 <!-- /harness:plan -->"""
@@ -625,7 +631,7 @@ assert H.class_name("") == "" and H.class_name("-") == ""
 issues = """<!-- harness:issues -->
 | ID | Severity | Status | Area | Class | Description | Ref |
 |----|----------|--------|------|-------|-------------|-----|
-| RV-1 | High | Open | guard | Blocked before, allowed now: prefixes × cp | `command cp L /tmp/b` and `exec cp L /tmp/b`; Direction: wrong result | BR-2 |
+| RV-1 | High | Open | guard | Blocked before, allowed now: prefixes × cp | `command cp L /tmp/b` and `exec cp L /tmp/b`; Scope: supported; Impact: regression; Direction: wrong result | BR-2 |
 <!-- /harness:issues -->"""
 rows = H.issue_rows(issues)
 assert rows[0]["id"] == "RV-1" and rows[0]["class"].startswith("Blocked before") and rows[0]["status"] == "Open", rows
@@ -770,6 +776,7 @@ edit "$K" "<one or two sentences: what outcome, for whom>" "Let read-only comman
 - AC-2: Given any other command, then the guard gives the outcome it gave at the base commit (BR-2)" \
   "- BR-1: <rule, stated precisely enough to test>" "- BR-1: a grep of the log and a cp from the log are allowed
 - BR-2 [Preservation]: every other command keeps the outcome the guard gave it at the base commit
+  - Otherwise: keep the base behavior if the parser cannot classify safely
   - Input space: prefixes × command words × targets × separators
   - Unacceptable failure: allowed now but blocked before is never acceptable
   - Allowed changes: EX-1, EX-2"
@@ -785,7 +792,7 @@ check '! $H check plan $X > "$W/cp.out" 2>&1 && grep -q "BR-2.*Oracle" "$W/cp.ou
 nok $H set-status Plan $X
 edit "$K" "  - Unacceptable failure: allowed now but blocked before is never" "  - Oracle: blocked() at the base commit (light-harness baseline src/guard.py)
   - Unacceptable failure: allowed now but blocked before is never"
-check '! $H check plan $X > "$W/cp.out" 2>&1 && grep -q "BR-2.*\[sweep\]" "$W/cp.out"' "a Preservation BR without a §8.4 sweep passed the plan gate"
+ok  $H check plan $X # a Preservation rule does not require a generated sweep before opt-in
 edit "$K" "- AC-2 → tests/test_guard.py: the BR-2 sweep" "- AC-2 → tests/test_guard.py: the BR-2 sweep
   - BR-2 [sweep] [in-suite] test_ac2_br2_sweep: every generated command against a golden file
     - generator: full cross product of 7 prefixes (4 the rule doesn't know) × 7 bodies × 4 separators"
@@ -849,7 +856,7 @@ def test_ac2_br2_sweep():
     assert diffs == [], f"{len(diffs)} of {len(GOLDEN)} differ: {diffs[:20]}"
 EOF
 check '[ "$(wc -l < "$D/tests/golden_guard.json")" -gt 190 ]' "the golden file wasn't generated from the base copy"
-check '! $H redgate $X > "$W/rg.out" 2>&1 && grep -q "BR-2" "$W/rg.out"' "red gate accepted a Preservation BR without a [sweep] test"
+check '! $H redgate $X > "$W/rg.out" 2>&1 && grep -q "BR-2" "$W/rg.out"' "red gate accepted an opted-in Preservation sweep without its tagged test"
 edit "$D/tests/test_guard.py" '"""AC-2: all' '"""AC-2 BR-2 [sweep]: all'
 printf 'from src.guard import blocked\ndef test_ac1_cat():\n    """AC-1"""\n    assert blocked("cat logs/app.log") is False\n' > "$D/tests/test_cat.py"
 check '! $H redgate $X > "$W/rg.out" 2>&1 && grep -qx "  tests.test_cat::test_ac1_cat" "$W/rg.out" && ! grep -qx "  tests.test_guard::test_ac2_br2_sweep" "$W/rg.out"' "red gate accepted a non-sweep test passing on the stubs, or refused the sweep"
@@ -938,7 +945,7 @@ EOF
 SEP="|----|----------|--------|------|-------|-------------|------------------|"
 edit "$K" "$SEP
 " "$SEP
-| RV-1 | High | Open | src/guard.py | Blocked before, allowed now: prefixes × cp from the log | \`command cp logs/app.log /tmp/b\` is allowed; the base blocked it; Direction: wrong result | BR-2 |
+| RV-1 | High | Open | src/guard.py | Blocked before, allowed now: prefixes × cp from the log | \`command cp logs/app.log /tmp/b\` is allowed; the base blocked it; Scope: supported; Impact: regression; Direction: wrong result | BR-2 |
 "
 nok $H probe add "$W/probe_rv1.py" --issue RV-9 $X       # no such issue
 nok $H probe add "$W/nosuch.py" --issue RV-1 $X
@@ -1002,7 +1009,7 @@ edit "$K" "| RV-1 | High | Open" "| RV-1 | High | Fixed"
 ok  $H set-status Review $X
 edit "$K" "| RV-1 | High | Fixed" "| RV-1 | High | Resolved" "$SEP
 " "$SEP
-| RV-2 | Medium | Open | src/guard.py | blocked before, allowed now: quoting | a quoted log path; Direction: wrong result | BR-2 |
+| RV-2 | Medium | Open | src/guard.py | blocked before, allowed now: quoting | a quoted log path; Scope: supported; Impact: regression; Direction: wrong result | BR-2 |
 "
 ok  $H verdict fail $X
 ok  $H set-status Build $X
@@ -1017,7 +1024,7 @@ check 'evq "any(e.get(\"command\")==\"verdict\" and e.get(\"same_class_reopened\
 nok $H probe drop RV-1.1 --name X --reason y $X </dev/null      # human only
 check 'human "$H probe drop RV-1.1 --name \"Human Approver\" --reason \"checked by hand\" $X" "" && ! $H probe list $X | grep -q "RV-1.1" && $H log guardfix | grep -q "probe-dropped"' "a human couldn't drop a probe"
 
-check '$H status $X | grep -q "^Sweeps: .*BR-2 \[Preservation\].*sweepers run one at a time"' "status doesn't list the rules to sweep, or still offers sweepers at once (#37)"
+check '! $H status $X | grep -q "^Sweeps:"' "status listed an in-suite sweep as an independent sweeper obligation (#60)"
 
 echo "A faster review: reused verify runs, parallel probes, baseline --out, sweeper (1.8.0)"
 check '[ "$($H version)" = 2.2.1 ] && grep -q "\"version\": \"2.2.1\"" "$PLUGIN/.claude-plugin/plugin.json" && grep -q "^version: 2.2.1" "$REPO/CITATION.cff"' "version is not 2.2.1 everywhere"
@@ -1037,7 +1044,7 @@ AG="$PLUGIN/agents"; SK="$PLUGIN/skills"
 check '[ -f "$AG/sweeper.md" ] && grep -q "^name: sweeper" "$AG/sweeper.md" && grep -q "^tools: .*Bash" "$AG/sweeper.md" && ! grep -q "^tools: .*Edit" "$AG/sweeper.md"' "sweeper agent missing, or it can edit files in place"
 check 'grep -q "baseline --out" "$AG/sweeper.md" && grep -qi "never.*contract" "$AG/sweeper.md" && grep -q "verify" "$AG/sweeper.md"' "sweeper agent lacks baseline --out or its limits"
 check '! grep -q "Re-run \`light-harness probe run" "$AG/reviewer.md" && ! grep -q "probe run --task <name>\` (the reviewer" "$SK/task-implement/SKILL.md"' "a duplicate probe run is still in the reviewer or implement instructions"
-check 'grep -q "light-harness:sweeper" "$SK/task-review/SKILL.md" && grep -q "parallel" "$SK/task-review/SKILL.md" && grep -q "SendMessage" "$SK/task-review/SKILL.md"' "task-review doesn't fan out to sweepers"
+check 'grep -q "light-harness:sweeper" "$SK/task-review/SKILL.md" && grep -q "one after another" "$SK/task-review/SKILL.md" && grep -q "SendMessage" "$SK/task-review/SKILL.md" && grep -q "start only the reviewer" "$SK/task-review/SKILL.md"' "task-review sweep obligations aren't conditional or serialized"
 check 'grep -qi "review-requested" "$AG/reviewer.md" && grep -qi "round 2" "$AG/reviewer.md"' "reviewer lacks the delta re-review"
 check 'grep -q "60 s" "$AG/sweeper.md" && grep -q "30 s" "$AG/reviewer.md" && grep -q "mkdtemp" "$AG/reviewer.md" && grep -q "mkdtemp" "$AG/sweeper.md"' "sweep/probe budgets or the temp-file rule missing"
 check 'grep -q "last \`verdict\` event" "$AG/reviewer.md" && grep -q "last \`verdict\` event" "$SK/task-review/SKILL.md" && grep -q "Base files" "$AG/sweeper.md" && grep -qi "small fresh sample" "$AG/reviewer.md"' "re-review anchor, base files or the reviewer's check of sweep reports missing"
@@ -1188,10 +1195,10 @@ check 'newsuite "$s" "[(e[\"gate\"],e.get(\"cache\"),e[\"duration_s\"]) for e in
 SEP="|----|----------|--------|------|-------|-------------|------------------|"
 edit "$K" "$SEP
 " "$SEP
-| RV-1 | Low | Open | src | timing: x | probe a | AC-1 |
-| RV-2 | Low | Open | src | timing: y | probe b | AC-1 |
-| RV-3 | Low | Open | src | timing: z | probe c | AC-1 |
-| RV-4 | Low | Open | src | timing: w | probe d | AC-1 |
+| RV-1 | Low | Open | src | timing: x | probe a; Scope: outside; Impact: benign; Direction: more work | AC-1 |
+| RV-2 | Low | Open | src | timing: y | probe b; Scope: outside; Impact: benign; Direction: more work | AC-1 |
+| RV-3 | Low | Open | src | timing: z | probe c; Scope: outside; Impact: benign; Direction: more work | AC-1 |
+| RV-4 | Low | Open | src | timing: w | probe d; Scope: outside; Impact: benign; Direction: more work | AC-1 |
 "
 cat > "$W/pr.py" <<'EOF'
 import os, sys, time

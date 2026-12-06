@@ -30,6 +30,8 @@ import sys
 import warnings
 from pathlib import Path
 
+from lh_machine import machine_env
+
 TASK_DIR = Path(__file__).resolve().parents[1]
 PLUGIN_SRC = TASK_DIR / "plugins" / "light-harness"
 HARNESS_SRC = PLUGIN_SRC / "scripts" / "harness.py"
@@ -196,6 +198,7 @@ class Lab:
         env = {k: v for k, v in os.environ.items()
                if k.upper() not in DROP_ENV and not k.upper().startswith(DROP_PREFIXES)}
         # no third-party pytest plugins in the toy suite: its output (in §10.4) is the same on every machine
+        env.update(machine_env(self.sandbox / "lh-machine", gitconfig=self.gitconfig))
         env.update(GIT_CONFIG_GLOBAL=str(self.gitconfig), ST_COUNT=ST_COUNT_REL, PYTHONIOENCODING="utf-8",
                    PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", COLUMNS="80")
         env.update(self.extra_env)
@@ -356,7 +359,8 @@ class Lab:
         write(self.task / "src" / "t.py", text)
 
     def add_issues(self) -> None:
-        rows = "".join(f"| RV-{i} | Low | Open | src | timing: c{i} | probe {i} | AC-1 |\n" for i in (1, 2, 3))
+        rows = "".join(f"| RV-{i} | Low | Open | src | timing: c{i} | probe {i}; Scope: outside; "
+                       "Impact: benign; Direction: more work | AC-1 |\n" for i in (1, 2, 3))
         edit(self.contract, SEP + "\n", SEP + "\n" + rows)
 
     def resolve_review(self) -> None:

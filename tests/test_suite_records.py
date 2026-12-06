@@ -338,7 +338,7 @@ def test_ac2_verify_times_tests_and_probes():
     assert len(gate_assigns) == 1
     expr = compile(ast.Expression(gate_assigns[0].value), "<gate>", "eval")
     for status, gate in (("Review", "review"), ("Build", "verify"), ("Rework", "verify")):
-        assert eval(expr, {"get_status": lambda text=None, s=status: s, "text": "x"}) == gate
+        assert eval(expr, {"get_status": lambda text=None, s=status: s, "text": "x", "stage": status}) == gate
 
 
 # --- AC-3: the reuse hit record ----------------------------------------------------------------------
@@ -421,16 +421,99 @@ def test_ac5_hook_matches_load_reuse_on_stored_files(monkeypatch, tmp_path, case
 
 
 def test_ac5_single_hook():
-    """AC-5 BR-4: verify() decides reuse only through verify_reuse_decision (once), never load_reuse."""
+    """AC-5 BR-4: verify() reads one cache snapshot, decides once with it, and diagnoses before running."""
     tree = _fn_tree(harness.verify)
     calls = _calls(tree, "verify_reuse_decision")
-    assert [ast.unparse(c) for c in calls] == ["verify_reuse_decision(key, fresh)"]
+    assert [ast.unparse(c) for c in calls] == ["verify_reuse_decision(key, fresh, entry=reuse_snapshot)"]
+    assert len(_calls(tree, "stored_reuse")) == 1
+    assert len(_calls(tree, "reuse_miss_details")) == 1
+    assert _calls(tree, "reuse_miss_details")[0].lineno < _calls(tree, "run_tests")[0].lineno
     assert _calls(tree, "load_reuse") == []
     # Compare the targets' structure, not unparse() text: Python 3.9 writes a tuple target as "(cache, hit)".
     assigns = [n for n in ast.walk(tree) if isinstance(n, ast.Assign) and n.value is calls[0]]
     assert len(assigns) == 1 and len(assigns[0].targets) == 1
     target = assigns[0].targets[0]
     assert isinstance(target, ast.Tuple) and [getattr(e, "id", None) for e in target.elts] == ["cache", "hit"]
+
+
+def test_issue58_gate_uses_one_snapshot(monkeypatch, tmp_path, capsys):
+    state = tmp_path / harness.STATE
+    state.mkdir()
+    cache = state / "verify-cache.json"
+    monkeypatch.setattr(harness, "reuse_file", lambda: cache)
+    monkeypatch.setattr(harness, "quiet_common", lambda: tmp_path)
+    monkeypatch.setattr(harness, "LAST_REUSE_PARTS", {})
+    old_env = {"NODE_OPTIONS": "--trace-warnings", "LH58_REMOVED": "lh58-removed-value", "PWD": "one"}
+    monkeypatch.setattr(harness, "clean_env", lambda: old_env)
+    old_key, new_key = "a" * 64, "b" * 64
+    harness.LAST_REUSE_PARTS[old_key] = {"tree": "old", "env": harness._reuse_part_hash(harness._reuse_env())}
+    harness.store_reuse(old_key, "", {"t::a": "passed"})
+    snapshot = harness.stored_reuse()
+    metadata = snapshot["env_fingerprints"]
+    assert (state / "verify-env-hmac.key").is_file()
+    assert "--trace-warnings" not in cache.read_text(encoding="utf-8")
+
+    new_env = {"LH58_PROJECT": "lh58-project-value", "NODE_OPTIONS": "--no-warnings", "PWD": "two"}
+    monkeypatch.setattr(harness, "clean_env", lambda: new_env)
+    harness.LAST_REUSE_PARTS[new_key] = {"tree": "new", "env": harness._reuse_part_hash(harness._reuse_env())}
+    cache.unlink()
+
+    assert harness.verify_reuse_decision(new_key, False, entry=snapshot) == ("miss", None)
+    assert harness.reuse_miss_details(new_key, snapshot) == (
+        ["tree", "env"], ["LH58_PROJECT", "LH58_REMOVED", "NODE_OPTIONS"])
+    assert harness.verify_reuse_decision(new_key, False, entry=None) == ("miss", None)
+    assert harness.reuse_miss_details(new_key, None) == ([], None)
+    assert harness.verify_reuse_decision(old_key, True, entry=snapshot) == ("bypass", None)
+
+    # A matching key can still be refused by the evidence checks. Neither is an environment miss.
+    cache_result, hit = harness.verify_reuse_decision(old_key, False, entry=snapshot)
+    assert cache_result == "hit" and hit is snapshot
+    monkeypatch.setattr(harness, "state_file", lambda *_: '{"sweeps": {"a": "hash"}}')
+    monkeypatch.setattr(harness, "_staged_sweeps", lambda text=None: [])
+    monkeypatch.setattr(harness, "trail_anchor", lambda: {"digest": "different"})
+    assert harness.reuse_checks_sweeps(hit, "red-gate") is None
+    assert not harness.reuse_anchored(hit)
+    assert harness.reuse_miss_details(old_key, hit) == ([], None)
+
+    legacy = {k: v for k, v in snapshot.items() if k != "env_fingerprints"}
+    corrupted = {**snapshot, "env_fingerprints": {**metadata, "hashes": {"FORGED_NAME": "0" * 64}}}
+    for entry in (legacy, corrupted, {**snapshot, "env_fingerprints": []}):
+        assert harness.reuse_miss_details(new_key, entry) == (["tree", "env"], None)
+        assert harness.reuse_digest(entry) == harness.reuse_digest(snapshot)
+        assert harness.verify_reuse_decision(old_key, False, entry=entry) == ("hit", entry)
+
+    def unreadable_state():
+        raise OSError("diagnostic storage is unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(harness, "quiet_common", unreadable_state)
+        assert harness.reuse_miss_details(new_key, snapshot) == (["tree", "env"], None)
+
+    key_file = state / "verify-env-hmac.key"
+    key_file.unlink()
+    assert harness.reuse_miss_details(new_key, snapshot) == (["tree", "env"], None)
+    assert not key_file.exists()
+    assert harness._verify_env_key(state, create=True) is not None
+    assert harness.reuse_miss_details(new_key, snapshot) == (["tree", "env"], None)
+    assert capsys.readouterr() == ("", "")
+
+
+def test_issue58_unprotected_key_keeps_cache_usable(monkeypatch, tmp_path):
+    state = tmp_path / harness.STATE
+    state.mkdir()
+    cache = state / "verify-cache.json"
+    key_file = state / "verify-env-hmac.key"
+    key_file.write_bytes(b"x" * 32)
+    key_file.chmod(0o644)
+    monkeypatch.setattr(harness, "reuse_file", lambda: cache)
+    monkeypatch.setattr(harness, "clean_env", lambda: {})
+    env_hash = harness._reuse_part_hash({})
+    monkeypatch.setattr(harness, "LAST_REUSE_PARTS", {"key": {"env": env_hash}})
+
+    harness.store_reuse("key", "", {"t::a": "passed"})
+    hit = harness.load_reuse("key")
+    assert hit and "env_fingerprints" not in hit
+    assert key_file.read_bytes() == b"x" * 32
 
 
 # --- AC-7 / BR-9: --fresh is a bypass ---------------------------------------------------------------

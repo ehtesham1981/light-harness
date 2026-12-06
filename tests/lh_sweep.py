@@ -1,6 +1,6 @@
 # Copyright 2026 Ehtesham Ahmed. Part of Light Harness (see NOTICE).
 # SPDX-License-Identifier: Apache-2.0
-"""Toy tasks with task-scoped sweeps (issue #37), on top of tests/lh_toy.py. A plain module, not conftest.py.
+"""Toy tasks with pre-#60 approvals for task-scoped sweeps (issue #37), on top of tests/lh_toy.py.
 
 The sweep toy differs from lh_toy's in three ways:
 - its config has `test_cmd_files: ["python3", "run_files.py", "{files}"]` (set before approval), and the repo
@@ -34,6 +34,7 @@ import lh_toy as T  # noqa: E402
 
 SWEEP_REL = ".light-harness/sweeps/test_br1_sweep.py"
 SWEEP_ID_PART = "test_br1_sweep"
+SWEEP_POLICY = "<!-- sweep-policy: opt-in -->"
 REF = f"refs/light-harness/tasks/{T.SLUG}"
 
 FILES_RUNNER = r'''"""Toy runner for chosen files: deterministic output, a junit file like pytest's."""
@@ -109,6 +110,7 @@ def test_br1_sweep():
 
 RULES = ("- BR-1 [Invariant]: triple(x) is 3 * x for every whole number x\n"
          "  - Input space: whole numbers 0..49\n"
+         "  - Otherwise: reject values outside the supported range\n"
          "  - Oracle: 3 * x\n"
          "  - Unacceptable failure: any x where triple(x) != 3 * x\n"
          "  - Allowed changes: none")
@@ -157,7 +159,8 @@ def probe_runs(toy: T.Toy) -> int:
 
 def add_issue_and_probe(toy: T.Toy) -> None:
     """Log RV-1 (Low, Open) in §11.2 and save a passing, counting probe RV-1.1 for it."""
-    T.edit(toy.contract, T.SEP + "\n", T.SEP + "\n| RV-1 | Low | Open | src | timing: c1 | probe 1 | AC-1 |\n")
+    T.edit(toy.contract, T.SEP + "\n", T.SEP + "\n| RV-1 | Low | Open | src | timing: c1 | probe 1; "
+           "Scope: outside; Impact: benign; Direction: more work | AC-1 |\n")
     p = toy.root / "probe_count.py"
     T.write(p, COUNTING_PROBE)
     toy.ok("probe", "add", str(p), "--issue", "RV-1", "--run", f'"{sys.executable}" {{file}} {{base}}')
@@ -195,6 +198,28 @@ def fill_explore(contract: Path, rules: bool = True) -> None:
     T.edit(contract, *pairs)
 
 
+def seed_legacy_approval(toy: T.Toy, slug: str = T.SLUG) -> None:
+    """Seed an in-flight pre-#60 approval without passing the new-plan gate with legacy syntax."""
+    assert T.under(toy.repo, toy.sandbox) and not T.under(toy.repo, T.TASK_DIR)
+    task = toy.repo / ".tasks" / slug
+    script = r"""
+import sys
+sys.path.insert(0, sys.argv[1])
+import harness as H
+H.set_root(sys.argv[2])
+text = H.contract().replace(sys.argv[3] + "\n", "", 1)
+assert H.get_status(text) == "Initialize" and "[sweep]" in H.block("test-strategy", text)
+H.CONTRACT.write_text(text, encoding=H.UTF8)
+H.write_status("Plan")
+plan = H.plan_hash()
+H.set_block("approval", f"**Approved by:** Human Approver  \n**Plan hash:** `{plan}`")
+H.write_status("Plan", "approved by Human Approver")
+H.record(f"harness: plan-approved by Human Approver [plan:{plan}]")
+"""
+    rc, out = toy.run([sys.executable, "-c", script, str(toy.scripts), str(task), SWEEP_POLICY])
+    assert rc == 0, out
+
+
 def _build_chain(root: Path, sandbox: Path) -> dict:
     machine = root / "machine"
     toy = T.Toy(root / "live", sandbox, machine)
@@ -218,9 +243,7 @@ def _build_chain(root: Path, sandbox: Path) -> dict:
     toy.config.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
     toy.ok("set-status", "Initialize")
     fill_explore(toy.contract)
-    toy.ok("set-status", "Plan")
-    rc, out = toy.human("approve", "--name", "Human Approver")
-    assert rc == 0, out
+    seed_legacy_approval(toy)
     snaps = {}
 
     def snap(name):

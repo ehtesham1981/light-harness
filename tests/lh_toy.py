@@ -428,7 +428,9 @@ def _build_chain(root: Path, sandbox: Path, flavour: str, suite_timeout) -> dict
     toy.code(IMPL)
     toy.git("add", "-A")
     toy.git("commit", "-qm", "triple")
-    rows = "".join(f"| RV-{i} | Low | Open | src | timing: c{i} | probe {i} | AC-1 |\n" for i in (1, 2, 3))
+    rows = "".join(
+        f"| RV-{i} | Low | Open | src | timing: c{i} | probe {i}; Scope: outside; Impact: benign; "
+        f"Direction: more work | AC-1 |\n" for i in (1, 2, 3))
     edit(toy.contract, SEP + "\n", SEP + "\n" + rows)
     snap("green")
     probe = toy.root / "probe_toy.py"

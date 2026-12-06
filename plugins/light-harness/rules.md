@@ -1,6 +1,6 @@
 # Light Harness: Working Rules
 
-Light Harness is running tasks in this repo. Each task runs through four gated stages in its own folder, `.tasks/<name>/` (a git worktree on branch `task/<name>`). **The task's contract, `.tasks/<name>/.light-harness/contract.md`, is the single source of truth**: requirements, plan, approval, build record, review and verdict all live there.
+Light Harness is running tasks in this repo. Each task runs through four gated stages in its own folder, `.tasks/<name>/` (a git worktree on branch `task/<name>`). The task contract at `.tasks/<name>/.light-harness/contract.md` holds the requirements, plan, build record, review and verdict. The audit trail records approvals and config amendments. Run `light-harness status` to check the current approval.
 
 The harness keeps nothing in the work repo. Its contract and config sit in the task folder's `.light-harness/` (ignored by git), and its audit trail lives in git refs (`refs/light-harness/`) that never reach a branch. The task branch holds only the work: your commits of tests and code. Never add harness files, rules or settings to the repo.
 

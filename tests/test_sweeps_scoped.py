@@ -34,6 +34,137 @@ def base(tmp_path_factory) -> Path:
     return tmp_path_factory.getbasetemp()
 
 
+def opt_in(br, stage, budget):
+    return (f"- {br} [sweep]\n"
+            "  - Generator: range(50)\n"
+            "  - Supported inputs: whole numbers 0..49\n"
+            "  - Fallback: reject values outside the supported range\n"
+            "  - Oracle: 3 * x\n"
+            f"  - Stage: {stage}\n"
+            f"  - Budget (seconds): {budget}\n")
+
+
+def issue60_build(base, tmp_path, entries):
+    toy = T.clone(T.chain(base)["plan"], tmp_path / "t", base)
+    T.edit(toy.contract, "- BR-1: <rule, stated precisely enough to test>",
+           S.RULES + "\n" + S.RULES.replace("BR-1 [Invariant]", "BR-2 [Preservation]"),
+           "- AC-1 → <unit / integration test description, examples used>", "- AC-1 → test_ac1\n" + entries)
+    if entries:
+        T.write(toy.task / "run_files.py", S.FILES_RUNNER)
+        toy.git("add", "run_files.py")
+        toy.git("commit", "-qm", "install targeted runner")
+        cfg = json.loads(toy.config.read_text(encoding="utf-8"))
+        cfg["test_cmd_files"] = ["python3", "run_files.py", "{files}"]
+        toy.config.write_text(json.dumps(cfg), encoding="utf-8")
+    rc, out = toy.human("approve", "--name", "Human Approver")
+    assert rc == 0, out
+    toy.ok("set-status", "Build")
+    T.write(toy.task / "tests" / "test_t.py", T.TASK_TEST)
+    toy.code(T.STUB)
+    S.use_log(toy)
+    return toy
+
+
+def test_issue60_ordinary_input_space_rules_reach_pass(base, tmp_path):
+    toy = issue60_build(base, tmp_path, "")
+    toy.ok("redgate")
+    toy.code(T.IMPL)
+    T.edit(toy.contract, "- [ ] AC-1", "- [x] AC-1")
+    toy.ok("set-status", "Review")
+    assert "Sweeps:" not in toy.ok("status")
+    assert "test suite passed" in toy.ok("verify")
+    toy.ok("verdict", "pass")
+    assert toy.status() == "Done" and S.sweep_runs(toy) == 0
+
+
+def test_issue60_runs_sweeps_at_their_planned_stage_and_reuses_evidence(base, tmp_path):
+    toy = issue60_build(base, tmp_path, opt_in("BR-1", "Build", 30) + opt_in("BR-2", "Review", 30))
+    S.write_sweep(toy)
+    S.write_sweep(toy, rel=".light-harness/sweeps/test_br2_sweep.py",
+                  text=S.sweep_text().replace("br1", "br2").replace("BR-1", "BR-2"))
+    toy.ok("redgate")
+    meta = json.loads(S.trail_file(toy, "redgate.json"))
+    assert len(meta["sweeps"]) == 2 and "sweep_tests" not in meta
+    assert S.sweep_runs(toy) == 0
+
+    toy.code(T.IMPL)
+    assert "BR-1 passed in Build" in toy.ok("verify")
+    assert S.sweep_runs(toy) == 1
+    T.edit(toy.contract, "- [ ] AC-1", "- [x] AC-1")
+    toy.ok("set-status", "Review")
+    assert S.sweep_runs(toy) == 1
+    rc, out = toy.h("verdict", "pass")
+    assert rc == 1 and "no passing" in out and "missing sweep evidence" in out \
+        and S.sweep_runs(toy) == 1, out
+
+    out = toy.ok("verify")
+    assert "test suite passed" in out and "cached, key" in out, out
+    assert "BR-1 passed (reused" in out and "BR-2 passed in Review" in out, out
+    assert S.sweep_runs(toy) == 2
+    toy.ok("verdict", "pass")
+    assert S.sweep_runs(toy) == 2
+
+
+def test_issue60_review_sweep_timeout_refuses_pass(base, tmp_path):
+    toy = issue60_build(base, tmp_path, opt_in("BR-1", "Review", 1))
+    S.write_sweep(toy, text=S.sweep_text().replace("    _log()", "    import time\n    time.sleep(10)"))
+    toy.ok("redgate")
+    toy.code(T.IMPL)
+    T.edit(toy.contract, "- [ ] AC-1", "- [x] AC-1")
+    toy.ok("set-status", "Review")
+    rc, out = toy.h("verify")
+    assert rc != 0 and "BR-1 timed out after 1 s in Review" in out, out
+    rc, out = toy.h("verdict", "pass")
+    assert rc != 0 and "no passing" in out, out
+
+
+def test_issue60_review_does_not_anchor_untrusted_build_evidence(base, tmp_path):
+    toy = issue60_build(base, tmp_path, opt_in("BR-1", "Review", 30))
+    S.write_sweep(toy)
+    toy.ok("redgate")
+    toy.code(T.IMPL)
+    toy.ok("set-status", "Review")
+    entry = json.loads(toy.cache.read_text(encoding="utf-8"))
+    fake = "tests.test_fake::test_result_never_run"
+    entry["results"][fake] = "passed"
+    toy.cache.write_text(json.dumps(entry), encoding="utf-8")
+
+    out = toy.ok("verify")
+    assert "cached, key" not in out and "BR-1 passed in Review" in out, out
+    assert fake not in json.loads(toy.cache.read_text(encoding="utf-8"))["results"]
+
+
+def test_issue60_junit_requires_the_exact_sweep_title():
+    files = {".light-harness/sweeps/shape.test.js":
+             "test('BR-1 [sweep]: empty', () => {});\n"
+             "test('BR-1 [sweep]: empty structure', () => {});\n"}
+    results = {"shape.test.js::BR-1 [sweep]: empty structure": "passed"}
+    assert H._sweep_result_problems("BR-1", files, results) == [
+        "BR-1: BR-1 [sweep]: empty did not report a passing result"]
+
+
+def test_issue60_js_sweep_title_can_contain_an_apostrophe():
+    files = {".light-harness/sweeps/shape.test.js":
+             "test(\"BR-1 [sweep]: can't parse an empty input\", () => {});\n"
+             "test('BR-1 [sweep]: can\\'t parse another input', () => {});\n"}
+    assert H.sweep_test_names(files, ["BR-1"], exact=True) == {
+        (".light-harness.sweeps.shape.test", "BR-1 [sweep]: can't parse an empty input"),
+        (".light-harness.sweeps.shape.test", "BR-1 [sweep]: can't parse another input")}
+    results = {"shape.test.js::BR-1 [sweep]: can't parse an empty input": "passed",
+               "shape.test.js::BR-1 [sweep]: can't parse another input": "passed"}
+    assert H._sweep_result_problems("BR-1", files, results) == []
+
+
+def test_issue60_junit_requires_each_python_class_method():
+    files = {".light-harness/sweeps/test_shapes.py":
+             'class TestEmpty:\n    def test_sweep(self):\n        """BR-1 [sweep]"""\n'
+             'class TestNested:\n    def test_sweep(self):\n        """BR-1 [sweep]"""\n'}
+    results = {"test_shapes.TestEmpty::test_sweep": "passed"}
+    assert H._sweep_result_problems("BR-1", files, results) == ["BR-1: test_sweep did not report a passing result"]
+    results["test_shapes.TestNested::test_sweep"] = "passed"
+    assert H._sweep_result_problems("BR-1", files, results) == []
+
+
 # --- task_sweep_files() ----------------------------------------------------------------------------
 def test_rule1_task_sweep_files(monkeypatch, tmp_path):
     """Rule 1 (task_sweep_files): sorted ROOT-relative posix paths of the files under .light-harness/sweeps/

@@ -222,6 +222,7 @@ def test_scoped_red_gate_refuses_missing_sweep_tag(base, tmp_path):
     toy.ok("redgate")
     assert [files_of(r) for r in S.runs(toy)] == [["tests/test_t.py"]]
     assert S.gate_file(toy, "redgate.json")["mode"] == "scoped"
+    assert "Sweeps:" not in toy.ok("status")  # an approved in-suite test needs no independent sweeper
 
 
 def test_scoped_red_gate_allow_passing(base, tmp_path):

@@ -2,7 +2,7 @@
 
 Status: Draft
 
-> This file is the single source of truth for the task. Sections 1–8 form the **plan region**: once the plan is approved, any edit there invalidates the approval.
+> Sections 1–8 form the **plan region**. Changes to the approved plan require fresh approval. The task’s audit trail records approvals and config amendments.
 > Blocks marked `harness:` (Status line, approval, red gate, verification, verdict, status log) are owned by the `light-harness` command. Agents must never edit them by hand.
 
 <!-- harness:plan -->
@@ -19,18 +19,20 @@ Status: Draft
 <!-- /harness:goal -->
 
 ## 2. Business Rules
+<!-- harness:finding-scope-impact-v1 -->
 
-A rule is an Example rule unless tagged. Tag a rule that holds for **every input**, not just for a few examples: `[Invariant]` (a property of every input) or `[Preservation]` (outcomes unchanged from the base commit, apart from listed changes). A tagged rule states four things as indented sub-bullets, and §8.4 names its generated sweep. For example:
+A rule is an Example rule unless tagged. Tag open-ended rules as `[Invariant]` or `[Preservation]`. State the supported `Input space:` and safe fallback under `Otherwise:` as indented sub-bullets, along with `Oracle:`, `Unacceptable failure:` and `Allowed changes:`. The approved §2 defines behavior; an optional §8.4 sweep records evidence for a named high-risk rule. For example:
 
 ```
 - BR-2 [Preservation]: commands the guard already blocks or allows keep their outcome
   - Input space: prefixes × command words × targets × separators, including ones the rule doesn't know
+  - Otherwise: refuse inputs the guard cannot classify with confidence
   - Oracle: the guard at the base commit (light-harness baseline <path>)
   - Unacceptable failure: allowed now but blocked before; blocking more is acceptable only if listed
   - Allowed changes: EX-3, EX-4
 ```
 
-An `[Invariant]` rule whose unacceptable failure is something skipped, reused, cached or not run also states `- Fail-safe: …` (on doubt or any error, do the full work). On a `small` task, tag a rule `[Invariant, critical]` or `[Preservation, critical]` to sweep it in full instead of a seeded sample of at most 200 cases.
+An `[Invariant]` rule whose unacceptable failure is something skipped, reused, cached or not run also states `- Fail-safe: …` (on doubt or any error, do the full work). On a `small` task, an opted-in sweep uses a seeded sample of at most 200 cases unless the rule is tagged `[Invariant, critical]` or `[Preservation, critical]`.
 
 <!-- harness:rules -->
 - BR-1: <rule, stated precisely enough to test>
@@ -102,15 +104,28 @@ Each step names the AC(s) it satisfies.
 <!-- /harness:steps -->
 
 ### 8.4 Test Strategy
-Map every AC to the tests that will prove it. For each `[Invariant]` or `[Preservation]` rule, add a sweep entry: a bullet with `BR-n [sweep]` and the test, naming its `generator:` (the dimensions and their values, including ones the rule doesn't recognise; a full cross product or a fixed seed) and its `oracle:` (how each expected outcome is computed), on that line or its sub-bullets. The sweep file goes in the task's `.light-harness/sweeps/` (never committed; the config needs `test_cmd_files` to run it). For a cheap sweep kept in the tracked suite, write `BR-n [sweep] [in-suite]`. Examples illustrate; the sweep proves.
+Map every AC to focused regression tests. For a high-risk rule the human chooses to sweep, add a `BR-n [sweep]` entry with these indented sub-bullets:
+
+```markdown
+- BR-n [sweep] → test_br_n_sweep.py
+  - Generator: deterministic dimensions and values, with a fixed seed if sampled
+  - Supported inputs: input classes the sweep must cover
+  - Fallback: safe behavior when an input is unsupported or the rule cannot decide
+  - Oracle: how the expected outcome is computed, including fallback cases
+  - Stage: Build
+  - Budget (seconds): 60
+```
+
+Use `Build` or `Review` for the stage. Put each rule's exploratory tests in its own test files under `.light-harness/sweeps/` and configure `test_cmd_files`. The red gate locks the files. Verification runs the sweep at the approved stage, reports a timeout, and reuses eligible passing evidence. For a cheap generated test in the tracked suite, use `BR-n [sweep] [in-suite]` with its generator and oracle. Ordinary rules use focused tests, full regression verification and independent review. Keep the `<!-- sweep-policy: opt-in -->` marker inside the test strategy block when editing the plan's Markdown.
 <!-- harness:test-strategy -->
+<!-- sweep-policy: opt-in -->
 - AC-1 → <unit / integration test description, examples used>
 <!-- /harness:test-strategy -->
 <!-- /harness:plan -->
 
 ## 9. Plan Approval
 <!-- harness:approval -->
-_Not approved. A human runs `light-harness approve --task <name> --name "Full Name"` in their own terminal._
+_Check the current approval with `light-harness status` and its history with `light-harness log --task <name>`. A human runs `light-harness approve --task <name> --name "Full Name"` in their own terminal._
 <!-- /harness:approval -->
 
 ## 10. Build Record
@@ -153,7 +168,7 @@ Class: the defect class, as `<short name>: <its dimensions>` (examples go in the
 <!-- /harness:issues -->
 
 ### 11.3 Review Summary
-<reviewer's overall assessment. For each [Invariant] or [Preservation] rule: the sweep's method (dimensions and values), sample size and number of differences, whether the sweep was re-run in full or checked, and any probes saved>
+<reviewer's overall assessment. For approved sweeps: check the generator, supported inputs, fallback and oracle. Record the stage, coverage, result, any reused evidence, and any probes saved. For legacy independent sweeps, include the method, sample size, number of differences and whether the sweep was checked or re-run.>
 
 Frozen generator BR-n: <dimensions and values>; seed <n>
 

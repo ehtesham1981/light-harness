@@ -11,6 +11,7 @@ and the contract are byte-identical before and after.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import re
@@ -80,7 +81,7 @@ def test_ac1_amend_concurrency_end_to_end(make):
     """AC-1 BR-1 BR-2 BR-5 BR-6 BR-7: in Build, a human adds `--test-concurrency={concurrency}` to a node
     test_cmd; verify fails anti-gaming before; `amend-config` records one `harness: config-amended by NAME`
     event naming the change and the reason, carrying the new config.json (the checked bytes) and
-    config-amend.json; the approval block gets the appended note; verify then passes its config check
+    config-amend.json and the appended audit approval note; verify then passes its config check
     (running `node --test --test-concurrency=<n>`), with approval and red gate unchanged and no new
     plan-approved or red-gate event."""
     lab = make("green")
@@ -91,8 +92,10 @@ def test_ac1_amend_concurrency_end_to_end(make):
     rc, out = lab.drive("verify")
     assert rc == 1 and CHANGED_MSG in out, out
 
+    before_contract = lab.text()
     rc, out = lab.amend(NAME, REASON)
     assert rc == 0, out
+    assert lab.text() == before_contract
     rows = _amend_rows(lab)
     assert len(rows) == 1, lab.subjects()
     sha, subject = rows[0]
@@ -108,7 +111,7 @@ def test_ac1_amend_concurrency_end_to_end(make):
     status = lab.status_out()
     assert [l for l in status.splitlines() if f"config-amended by {NAME}" in l], status
 
-    approval = lab.block("approval")
+    approval = H.block("approval", lab.trail_file(sha, "contract.md"))
     assert "**Approved by:** Human Approver" in approval, approval
     assert f"**Config amended** by {NAME}" in approval and REASON in approval, approval
 
@@ -182,7 +185,7 @@ def _timeout_warn_lines(out: str) -> list:
 
 
 def test_ac3_chained_amendments_capped_by_plan(make):
-    """AC-3 BR-4.3 BR-5 BR-9: amendments stack (each note appended to the approval block); a later amendment
+    """AC-3 BR-4.3 BR-5 BR-9: amendments stack in the audit approval note; a later amendment
     that changes only `parallel` keeps verify's ⚠ for the still-raised `probe_timeout 600 → 1800`; amending
     probe_timeout back to 600 removes the ⚠; no amendment can raise probe_timeout beyond 3x the plan-approved
     value although it is within 3x of an earlier amendment."""
@@ -192,7 +195,7 @@ def test_ac3_chained_amendments_capped_by_plan(make):
     lab.change_cfg(parallel=2)
     rc, out = lab.amend("Sam Human", "second")
     assert rc == 0, out
-    approval = lab.block("approval")
+    approval = H.block("approval", lab.trail_file(_amend_rows(lab)[0][0], "contract.md"))
     assert f"**Config amended** by {NAME}" in approval and "**Config amended** by Sam Human" in approval, approval
     assert approval.index(NAME) < approval.index("Sam Human")
     rc, out = lab.drive("verify")
@@ -415,7 +418,8 @@ def test_ac4_approved_snapshot_without_config(make):
     assert newest.startswith("harness: plan-approved"), newest
     lab.drop_from_newest_event("config.json")
     assert lab.trail_file(lab.ref_sha(), "config.json") is None
-    lab.must("set-status", "Build")
+    # Simulate a legacy Build task whose approval had no usable config snapshot.
+    AL.T.edit(lab.contract, "Status: Plan", "Status: Build")
     lab.change_cfg(parallel=2)
     ref, text = lab.ref_sha(), lab.text()
     rc, out = lab.amend()
@@ -430,7 +434,7 @@ def test_ac4_approved_snapshot_config_not_object(make, content):
     lab = make("plan")
     assert lab.trail_rows()[0][1].startswith("harness: plan-approved")
     lab.replace_in_newest_event("config.json", content)
-    lab.must("set-status", "Build")
+    AL.T.edit(lab.contract, "Status: Plan", "Status: Build")
     lab.change_cfg(parallel=2)
     ref, text = lab.ref_sha(), lab.text()
     rc, out = lab.amend()
@@ -464,6 +468,136 @@ def test_ac4_guard_existing_human_only_message_unchanged():
     assert own, "no BLOCK_BASH entry of its own for amend-config"
 
 
+# --- issue #61 ----------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("changed", ["CONTRACT", "CONFIG"])
+@pytest.mark.parametrize("when", ["prompt", "publication"])
+def test_approval_rejects_changed_inputs(make, tmp_path, changed, when):
+    lab = make("pending")
+    before_ref, before_contract = lab.ref_sha(), lab.text()
+    if changed == "CONTRACT":
+        target = lab.contract
+        edited = before_contract.replace("1. triple (AC-1)", "1. compute triple (AC-1)")
+        assert edited != before_contract
+    else:
+        target = lab.config
+        edited = json.dumps(dict(lab.cfg(), probe_timeout=123)) + "\n"
+
+    if when == "prompt":
+        with lab.approval_prompt(NAME) as (proc, shown):
+            target.write_text(edited, encoding="utf-8")
+            out, _ = proc.communicate("APPROVE\n", timeout=30)
+        rc, out = proc.returncode, shown + out
+    else:
+        swap = tmp_path / "change-at-publication"
+        swap.write_text(edited, encoding="utf-8")
+        rc, out = lab.drive("approve", "--name", NAME, human=True, stdin="APPROVE\n",
+                            extra={"LHT_APPROVAL_SWAP": str(swap), "LHT_APPROVAL_TARGET": changed})
+
+    assert target.read_text(encoding="utf-8") == edited
+    expected_contract = edited if changed == "CONTRACT" else before_contract
+    assert_refused(lab, rc, out, before_ref, expected_contract, "stale", "reopen approval")
+    rc, out = lab.drive("set-status", "Build")
+    assert rc == 1 and "plan has not been approved" in out, out
+
+
+def test_only_one_concurrent_confirmation_is_recorded(make):
+    lab = make("pending")
+    before_contract = lab.text()
+    with lab.approval_prompt(NAME) as (first, _), lab.approval_prompt("Sam Human") as (second, _):
+        for proc in (first, second):
+            proc.stdin.write("APPROVE\n")
+            proc.stdin.flush()
+        results = []
+        for name, proc in ((NAME, first), ("Sam Human", second)):
+            out, _ = proc.communicate(timeout=30)
+            results.append((proc.returncode, out, name))
+
+    assert sorted(rc for rc, _, _ in results) == [0, 1], results
+    winner = next(name for rc, _, name in results if rc == 0)
+    loser_out = next(out for rc, out, _ in results if rc != 0)
+    assert "reopen approval" in loser_out, loser_out
+    approvals = [s for s in lab.subjects() if s.startswith("harness: plan-approved")]
+    assert approvals == [f"harness: plan-approved by {winner} [plan:{H.plan_hash(lab.text())}]"]
+    audited = lab.trail_file(lab.ref_sha(), "contract.md")
+    assert f"**Approved by:** {winner}" in H.block("approval", audited)
+    assert H.block("status-log", audited).count("approved by") == 1
+    assert lab.text() == before_contract
+    lab.must("set-status", "Build")
+
+
+def test_approval_rejects_confirmation_after_task_switch(make):
+    lab = make("pending")
+    before_ref, before_contract = lab.ref_sha(), lab.text()
+    with lab.approval_prompt(NAME) as (proc, shown):
+        lab.git("switch", "-c", "task/other")
+        out, _ = proc.communicate("APPROVE\n", timeout=30)
+
+    assert_refused(lab, proc.returncode, shown + out, before_ref, before_contract, "stale", "reopen approval")
+    rc, _ = lab.run(["git", "show-ref", "--verify", "--quiet", "refs/light-harness/tasks/other"])
+    assert rc == 1
+
+
+def test_approval_snapshots_prompt_inputs_and_requires_reapproval_on_config_drift(make):
+    lab = make("pending")
+    AL.T.edit(lab.contract, "- <explicitly not doing>",
+              "<!-- harness:approval -->\nAn approval marker example.\n<!-- /harness:approval -->")
+    config = lab.config.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+    lab.config.write_bytes(config)
+    plan = H.block("plan", lab.text())
+    out = lab.must("approve", "--name", NAME, human=True, stdin="APPROVE\n")
+    assert f"Plan hash {H.plan_hash(lab.text())}" in out
+    assert f"Config hash {hashlib.sha256(config).hexdigest()[:16]}" in out
+    sha = lab.ref_sha()
+    assert H.block("plan", lab.trail_file(sha, "contract.md")) == plan
+    recorded = subprocess.run(["git", "show", f"{sha}:config.json"], cwd=lab.repo, env=lab.env(),
+                              capture_output=True, check=True).stdout
+    assert recorded == config
+
+    lab.change_cfg(probe_timeout=123)
+    status = lab.status_out()
+    assert re.search(r"^Approval:.*config\.json changed after the plan was approved", status, re.M), status
+    assert re.search(r"^Next:.*human approval", status, re.M), status
+    before_contract = lab.text()
+    rc, out = lab.drive("set-status", "Build")
+    assert_refused(lab, rc, out, sha, before_contract, CHANGED_MSG, "approve")
+    lab.must("approve", "--name", NAME, human=True, stdin="APPROVE\n")
+    lab.must("set-status", "Build")
+
+
+def test_approval_preserves_save_after_final_publication_check(make, tmp_path):
+    lab = make("pending")
+    captured = lab.text()
+    edited = captured.replace("1. triple (AC-1)", "1. triple the value (AC-1)")
+    assert edited != captured
+    swap = tmp_path / "editor-save.md"
+    swap.write_text(edited, encoding="utf-8")
+
+    lab.must("approve", "--name", NAME, human=True, stdin="APPROVE\n",
+             extra={"LHT_APPROVAL_SWAP": str(swap), "LHT_APPROVAL_AFTER_CHECK": "1",
+                    "LHT_APPROVAL_TARGET": "CONTRACT"})
+
+    assert lab.contract.read_bytes() == swap.read_bytes()
+    recorded = lab.trail_file(lab.ref_sha(), "contract.md")
+    assert H.block("plan", recorded) == H.block("plan", captured)
+    assert f"**Approved by:** {NAME}" in H.block("approval", recorded)
+    assert json.loads(lab.trail_file(lab.ref_sha(), "config.json")) == lab.cfg()
+    rc, out = lab.drive("set-status", "Build")
+    assert rc == 1 and "plan changed after approval" in out, out
+
+
+def test_build_rechecks_approval_after_baseline(make):
+    lab = make("plan")
+    before_contract = lab.text()
+    edited = json.dumps(dict(lab.cfg(), probe_timeout=123)) + "\n"
+    lab.ctl(f"from pathlib import Path\nPath({str(lab.config)!r}).write_text({edited!r}, encoding='utf-8')\n")
+
+    rc, out = lab.drive("set-status", "Build")
+
+    assert lab.config.read_text(encoding="utf-8") == edited
+    assert rc == 1 and CHANGED_MSG in out, out
+    assert lab.text() == before_contract
+
+
 # --- AC-5 --------------------------------------------------------------------------------------------------
 def test_ac5_reapproval_discards_amendments(make):
     """AC-5 BR-2 BR-6: after an amendment, going back to Plan and approving again makes the new plan-approved
@@ -475,8 +609,12 @@ def test_ac5_reapproval_discards_amendments(make):
     assert "config-amended by" in lab.status_out()
     amended = lab.config.read_text(encoding="utf-8")
     lab.must("set-status", "Plan")
+    lab.must("set-status", "Build")
+    lab.must("set-status", "Plan")
     lab.change_cfg(probe_timeout=450)
-    lab.must("approve", "--name", "Human Approver", human=True, stdin="APPROVE\n")
+    lab.must("approve", "--name", "Sam Human", human=True, stdin="APPROVE\n")
+    note = H.block("approval", lab.trail_file(lab.ref_sha(), "contract.md"))
+    assert "**Approved by:** Sam Human" in note and "Config amended" not in note, note
     status = lab.status_out()
     assert "config-amended" not in status, status
     lab.must("set-status", "Build")
