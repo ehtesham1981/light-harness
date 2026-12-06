@@ -1205,7 +1205,12 @@ def _in_suite_result_problems(text: str | None, files: dict, results: dict) -> l
             class_suffix = module[len(file_module):].lstrip(".") if module.startswith(file_module + ".") else ""
             return reported == source and (match[2] or "").lstrip(".") == class_suffix
         raw = re.sub(r"\.(?:mjs|cjs|js|jsx|ts|tsx|py)$", "", raw, flags=re.I)
-        return module.lstrip(".") == raw.lstrip(".")
+        expected = module.lstrip(".")
+        reported = raw.lstrip(".")
+        # pytest's --rootdir can shorten module identities (for example,
+        # tests.test_shape -> test_shape). Accept that only when the shortened
+        # identity maps to this planned source module.
+        return expected == reported or expected.endswith("." + reported)
 
     problems = []
     for br in sorted(rules):
