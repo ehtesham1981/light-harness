@@ -158,9 +158,10 @@ _Not run._
 
 ### 11.2 Issues
 Severity: Critical | High | Medium | Low. Status: Open | Fixed | Resolved | Won't fix | Follow-up.
-Only the reviewer sets **Resolved**. **Won't fix** is allowed for Low only. Any Critical, High or Medium issue that isn't Resolved or Follow-up blocks a pass.
+Only the reviewer sets **Resolved**. **Won't fix** is allowed for nonblocking Low findings only. Unresolved Critical, High or Medium findings block PASS. Findings with blocking scope or impact also block regardless of severity; they must be resolved, not deferred or waived. Keep earlier blocking findings visible with their blocking classification until verified resolution.
 Direction: every Critical, High or Medium issue states `Direction: wrong result` (a wrong result could get through, or a gate crashes) in its description. An issue that can only cause extra work (an extra run, an extra block) is `Direction: more work` and Low.
-Follow-up: from review round 3, an issue that is neither a regression nor a failure inside the input space of the sweep approved with the plan may be set to Follow-up, with that reason in its description. It doesn't block; the verdict lists it with a `gh issue create` command.
+Scope and impact: give each finding a unique `RV-n` ID, cite the approved BR, AC or Plan, describe concrete input, expected behavior and observed impact, and state `Scope: supported`, `Scope: fallback`, `Scope: outside` or `Scope: uncertain`, and `Impact: contract violation`, `Impact: regression`, `Impact: unsafe` or `Impact: benign`. Supported, fallback or uncertain scope, or contract violation, regression or unsafe impact, blocks PASS until resolved. The approved §2 defines scope, not the sweep generator.
+Follow-up: only from review round 3, propose a Low, benign, outside-scope finding whose approved fallback is met, with `Direction: more work` and an approved BR or AC reference (cite the affected BR if the plan has open-ended rules). An earlier blocking finding cannot become a Follow-up. Before PASS the human must run `light-harness accept-follow-up RV-n --task <name> --name "Full Name" --reason "..."` for each proposal. Acceptance is tied to the exact finding, review round and plan approval. Accepted Follow-ups appear in the verdict with a `gh issue create` command.
 Class: the defect class, as `<short name>: <its dimensions>` (examples go in the description). Another instance of an earlier class reuses its short name. `-` for none.
 <!-- harness:issues -->
 | ID | Severity | Status | Area | Class | Description | Ref (AC/BR/Plan) |
@@ -170,7 +171,7 @@ Class: the defect class, as `<short name>: <its dimensions>` (examples go in the
 ### 11.3 Review Summary
 <reviewer's overall assessment. For approved sweeps: check the generator, supported inputs, fallback and oracle. Record the stage, coverage, result, any reused evidence, and any probes saved. For legacy independent sweeps, include the method, sample size, number of differences and whether the sweep was checked or re-run.>
 
-Frozen generator BR-n: <dimensions and values>; seed <n>
+For legacy independent sweep obligations only: Frozen generator BR-n: <dimensions and values>; seed <n>
 
 ### 11.4 Verdict
 <!-- harness:verdict -->
