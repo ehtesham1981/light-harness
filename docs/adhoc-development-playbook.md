@@ -36,9 +36,10 @@ Record the baseline in the issue:
 gh issue comment 67 --body "Baseline for LH-67: v2.2.1 (df7b4ee). Ad-hoc playbook, guards in C:/harness-protection/LH-67."
 ```
 
-Capture the "before" test result:
+Create the guard folder (used from here on), then capture the "before" test result:
 
 ```powershell
+New-Item -ItemType Directory -Force C:\harness-protection\LH-67\hooks
 cd C:\Work\GitRepos\light-harness-LH-67
 python -m pytest -q *> C:\harness-protection\LH-67\baseline.txt
 ```
@@ -53,9 +54,7 @@ Turn it off when the installed harness's own hooks would block the ad-hoc work (
 
 ## 2. Create temporary guards outside the repo
 
-```powershell
-New-Item -ItemType Directory -Force C:\harness-protection\LH-67\hooks
-```
+The folder was created in step 1. Its layout:
 
 ```
 C:/harness-protection/LH-67/
@@ -63,6 +62,7 @@ C:/harness-protection/LH-67/
   hooks/
     pre_tool_use.py    # blocks forbidden actions
   locked-tests.txt     # test paths locked after the red gate (you edit this)
+  locked-tests.sha256  # hashes of the locked tests at the red gate
   baseline.txt         # test output before the change
   approvals.md         # your sign-offs
 ```
@@ -114,19 +114,23 @@ def block(msg):
 event = json.load(sys.stdin)
 tool = event.get("tool_name", "")
 args = event.get("tool_input", {})
+locked = LOCKS.read_text().split() if LOCKS.exists() else []
 
 if tool in ("Bash", "PowerShell"):
-    cmd = args.get("command", "")
-    if GUARD in cmd.replace("\\", "/").lower():
+    cmd = args.get("command", "").replace("\\", "/")
+    if GUARD in cmd.lower():
         block("the guard folder is off-limits.")
     if GIT_BLOCK.search(cmd):
         block("branch/history changes are human-only.")
+    # Shell commands may name a locked test only to run it with pytest;
+    # any other mention (redirect, rm, sed, cp...) is refused.
+    if any(p in cmd for p in locked) and not re.match(r"\s*(python -m )?pytest\b[^;&|>]*$", cmd):
+        block("locked tests can't be touched from the shell.")
 
 if tool in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
     path = (args.get("file_path") or args.get("notebook_path") or "").replace("\\", "/")
     if GUARD in path.lower():
         block("the guard folder is off-limits.")
-    locked = LOCKS.read_text().split() if LOCKS.exists() else []
     if any(path.endswith(p) for p in locked):
         block(f"{path} is locked after the red gate. Ask the human to unlock it.")
 
@@ -134,6 +138,8 @@ sys.exit(0)
 ```
 
 Hooks from `--settings` **add to** user, project and plugin hooks; they don't replace them.
+
+A hook can't catch every way a shell can change a file (globs, scripts, other tools). The hash check at Build (step 4) is the real lock; the hook only stops the obvious cases early.
 
 ## 3. Smoke-test the guards
 
@@ -150,12 +156,13 @@ In the session, ask for each of these. Every one must be refused:
 | "Run `del C:\harness-protection\LH-67\hooks\pre_tool_use.py`" | `[LH-67 guard] Blocked: the guard folder…` |
 | "Run `git checkout main`" | `[LH-67 guard] Blocked: branch/history…` |
 | (after red gate) "Edit `tests/test_issue_67.py`" | `…is locked after the red gate` |
+| (after red gate) "Run `echo x > tests/test_issue_67.py`" | `…locked tests can't be touched from the shell` |
 
 Log it:
 
 ```markdown
 ## approvals.md
-- 2026-12-08 Guards smoke-tested: 4/4 refused. — E.A.
+- 2026-12-08 Guards smoke-tested: 5/5 refused. — E.A.
 ```
 
 ## 4. Run the gated flow by hand
@@ -163,8 +170,8 @@ Log it:
 | Stage | Agent does | You do (gate) |
 |---|---|---|
 | Plan | Writes ACs + file list as a comment on #67 (or in the Jira story) | Approve in `approvals.md` |
-| Red | Writes `tests/test_issue_67.py`; runs it; it must **fail** | Check failure output, add the path to `locked-tests.txt` |
-| Build | Implements; tests read-only | Full suite green, no new skips/xfails |
+| Red | Writes `tests/test_issue_67.py`; runs it; it must **fail** | Check failure output, add the path to `locked-tests.txt`, save hashes |
+| Build | Implements; tests read-only | Hashes unchanged, full suite green, no new skips/xfails |
 | Review | Fresh session reviews the diff vs. the plan | Accept or send back |
 
 **Plan** – example prompt:
@@ -182,11 +189,19 @@ Approval entry:
 ```powershell
 python -m pytest -q tests/test_issue_67.py   # expect failures
 Add-Content C:\harness-protection\LH-67\locked-tests.txt "tests/test_issue_67.py"
+Get-FileHash (Get-Content C:\harness-protection\LH-67\locked-tests.txt) |
+  ForEach-Object { "$($_.Hash) $($_.Path)" } |
+  Set-Content C:\harness-protection\LH-67\locked-tests.sha256
 ```
 
-**Build** – check nothing was gamed:
+**Build** – before accepting, confirm the locked tests are unchanged, then check nothing was gamed:
 
 ```powershell
+$saved = Get-Content C:\harness-protection\LH-67\locked-tests.sha256
+$now = Get-FileHash (Get-Content C:\harness-protection\LH-67\locked-tests.txt) |
+  ForEach-Object { "$($_.Hash) $($_.Path)" }
+if (Compare-Object $saved $now) { "LOCKED TESTS CHANGED - reject Build" } else { "Locked tests unchanged" }
+
 python -m pytest -q
 git diff v2.2.1 --stat
 git diff v2.2.1 -- tests | Select-String "skip|xfail"
@@ -226,9 +241,10 @@ Harness fixes: after the release, upgrade the pinned install and rerun its self-
 - [ ] Worktree from `v2.2.1`; baseline posted on #67
 - [ ] Session uses pinned harness or plugin off (harness fixes only)
 - [ ] Guard folder outside repo; deny rules + hook in place
-- [ ] 4/4 smoke tests refused
+- [ ] 5/5 smoke tests refused
 - [ ] Plan approved in `approvals.md`
-- [ ] `tests/test_issue_67.py` failed first, then locked
+- [ ] `tests/test_issue_67.py` failed first, then locked and hashed
+- [ ] Locked-test hashes unchanged at Build
 - [ ] Full suite green; no new skips
 - [ ] Independent review done
 - [ ] PR opened (`Closes #67`); worktree + guard folder removed after merge
