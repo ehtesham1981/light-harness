@@ -330,8 +330,10 @@ def test_late_unsafe_finding_cannot_be_accepted(round3, tmp_path):
     assert rc == 0 and lab.stage() == "Rework", out
     lab.ok("set-status", "Build")
     lab.ok("set-status", "Review")
-    VL.edit(lab.contract, "| Low | Open |", "| Low | Follow-up |", "Impact: unsafe", "Impact: benign",
-            "Direction: wrong result", "Direction: more work")
+    # Edit the RV-4 row itself: the template's §11.2 prose also names these field values.
+    VL.edit(lab.contract, "| Low | Open |", "| Low | Follow-up |",
+            "Scope: outside; Impact: unsafe; Direction: wrong result",
+            "Scope: outside; Impact: benign; Direction: more work")
     refused(lab, "pass", "retain the earlier blocking scope or impact")
 
 
