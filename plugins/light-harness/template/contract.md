@@ -171,7 +171,9 @@ Class: the defect class, as `<short name>: <its dimensions>` (examples go in the
 ### 11.3 Review Summary
 <reviewer's overall assessment. For approved sweeps: check the generator, supported inputs, fallback and oracle. Record the stage, coverage, result, any reused evidence, and any probes saved. For legacy independent sweeps, include the method, sample size, number of differences and whether the sweep was checked or re-run.>
 
-For legacy independent sweep obligations only: Frozen generator BR-n: <dimensions and values>; seed <n>
+For legacy independent sweep obligations only, record the frozen generator in this format:
+
+Frozen generator BR-n: <dimensions and values>; seed <n>
 
 ### 11.4 Verdict
 <!-- harness:verdict -->
