@@ -15,9 +15,9 @@ For pytest, a task can use these settings.
 }
 ```
 
-For a Node.js repository using the built-in JUnit reporter, give each file a top-level `describe` named after
-its repo-relative path. That gives the report file provenance. A custom reporter can supply a JUnit
-`testcase` file attribute instead.
+The Node.js built-in JUnit reporter can identify tests by a `testcase` file attribute. For versions that
+omit it, give each file a top-level `describe` named after its repo-relative path, as shown below. The
+harness uses the file and enclosing suites to distinguish repeated test titles.
 
 ```js
 import { describe, it } from 'node:test';
@@ -64,6 +64,8 @@ runner, choose full regression with the following entry.
 Plain `verify` checks the locked story tests and approved scoped regression files. Add optional files for
 a single check with repeatable `--test-file <path>`. The harness validates, deduplicates and sorts the file
 arguments. Each file must report test results. Changing the approved list requires plan reapproval.
+Verification also checks the previously passing tests recorded for those files. If an older baseline
+contains a missing test whose source file cannot be determined, the targeted check fails.
 
 `set-status Review` uses targeted verification even for a full plan. The reviewer checks the candidate
 and recommends a verdict. `verdict pass` reuses eligible evidence for the approved scope and reviewed

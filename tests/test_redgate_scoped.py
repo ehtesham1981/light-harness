@@ -566,6 +566,33 @@ def test_run_tests_files_none_uses_test_cmd(hroot):
     assert hroot.seen == [want, want]
 
 
+@pytest.mark.parametrize("file_attribute", [False, True], ids=["node-22", "node-24"])
+def test_targeted_node_report_distinguishes_repeated_titles(hroot, monkeypatch, file_attribute):
+    paths = ["tests/a.test.js", "tests/b.test.js"]
+    suites = []
+    for path in paths:
+        T.write(hroot.repo / path, "")
+        source = f' file="{(hroot.repo / path).as_posix()}"' if file_attribute else ""
+        testcase = f'<testcase classname="test" name="works"{source}/>'
+        contexts = "".join(f'<testsuite name="{context}">{testcase}</testsuite>' for context in ("alpha", "beta"))
+        suites.append(f'<testsuite name="{path}">{contexts}</testsuite>')
+
+    def run_process(*args, **kwargs):
+        T.write(H.JUNIT, "<testsuites>" + "".join(suites) + "</testsuites>")
+        return 0, ""
+
+    monkeypatch.setattr(H, "run_process", run_process)
+    command = ["node", "--test", "--test-reporter=junit"]
+    cfg = _cfg(test_cmd=command, test_cmd_targeted=command + ["{files}"])
+    rc, _, results = H.run_tests(cfg)
+    assert rc == 0 and len(results) == 4
+    assert all(test.partition("::")[2] == "works" for test in results)
+    where = H.regression_report_files(cfg, results, H.LAST_FILES)
+    assert sorted(where.values()) == sorted(paths * 2)
+    assert all(any(test.startswith(path) and context in test.partition("::")[0] for test in results)
+               for path in paths for context in ("alpha", "beta"))
+
+
 @pytest.mark.parametrize("cmd,files,want", [
     (["node", "--test", "{files}"], ["a.test.js", "b.test.js"],
      ["node", "--test", "a.test.js", "b.test.js", "{junit}"]),

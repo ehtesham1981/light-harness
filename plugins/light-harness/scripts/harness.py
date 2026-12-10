@@ -547,6 +547,11 @@ def _baseline_at(sha: str, key: str = "passing"):
         data = json.loads(raw)
     except json.JSONDecodeError:
         return None
+    if not isinstance(data, dict):
+        return None
+    if key == "where":
+        where = data.get(key)
+        return {n: f for n, f in where.items() if isinstance(f, str)} if isinstance(where, dict) else None
     if key != "passing" and key not in data:
         return None  # a baseline recorded before this key existed
     return set(data.get(key) or [])
@@ -572,6 +577,11 @@ def baseline_skipped():
     """Tests that were skipped before this task started (e.g. platform-specific skips, #56); the red
     gate lets them skip. None when the baseline doesn't list skips (an older baseline, or none)."""
     return _baseline("skipped")
+
+
+def baseline_sources() -> dict:
+    """The original report's repo-relative paths, when recorded with the baseline."""
+    return _baseline("where") or {}
 
 
 def task_test_files(cfg, base=None) -> list[str]:
@@ -3698,6 +3708,41 @@ def test_files(cfg) -> list[str]:
     return [f for f in all_files() if matches(f, cfg["test_globs"]) and not matches(f, cfg["always_allowed"])]
 
 
+def reported_test_path(source: str) -> str | None:
+    try:
+        return (ROOT / source.replace("\\", "/")).resolve().relative_to(ROOT).as_posix()
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def targeted_junit_identity(testcase, parents) -> tuple[str, str | None]:
+    """Qualify Node's generic classname with its source file and enclosing describe blocks."""
+    classname = testcase.get("classname", "")
+    source = testcase.get("file")
+    suites = []
+    parent = parents.get(testcase)
+    while parent is not None:
+        if label := parent.get("name"):
+            suites.append(label)
+        parent = parents.get(parent)
+    # Older Node reporters can identify the file via a path-named describe instead of a file attribute.
+    file_suites = {label: reported_test_path(label) for label in suites
+                   if Path(label).suffix.lower() in CODE_EXT and (ROOT / label).is_file()}
+    if not source and file_suites:
+        source = next(iter(file_suites))
+        if classname != "test":
+            classname = source
+    if classname == "test" and source:
+        path = reported_test_path(source)
+        classname = path if path is not None else source.replace("\\", "/")
+        context = [label for label in reversed(suites)
+                   if label not in file_suites or file_suites[label] != path]
+        if context:
+            # Keep the test title after the first double colon for tagged sweep recognition.
+            classname += "." + json.dumps(context).replace(":", r"\u003a")
+    return f"{classname}::{testcase.get('name', '')}", source
+
+
 def run_tests(cfg, files=None):
     """Run the test command and read its JUnit report: (rc, out, {id: outcome}). With `files` (paths
     relative to the task folder, or absolute), the command is `test_cmd_files` with its `{files}` argument
@@ -3718,6 +3763,7 @@ def run_tests(cfg, files=None):
         cmd.append(cfg["junit_arg"].format(path=str(junit_path)))
     timeout = suite_timeout(cfg)
     results, where = {}, {}
+    targeting = "test_cmd_targeted" in cfg
     try:  # Hold the task's run lock through the report read so concurrent checks cannot swap reports.
         with base_hidden(), run_temp() as tmp, _runs_stop_on_interrupt():
             junit_path.parent.mkdir(parents=True, exist_ok=True)
@@ -3725,24 +3771,17 @@ def run_tests(cfg, files=None):
             rc, out = run_process(cmd, run_env(tmp), timeout, on_start=note_suite)
             if junit_path.exists():
                 root = ET.parse(junit_path).getroot()
-                if "test_cmd_targeted" in cfg and root.tag not in ("testsuite", "testsuites"):
+                if targeting and root.tag not in ("testsuite", "testsuites"):
                     raise ET.ParseError("expected a JUnit testsuite or testsuites element")
-                # Node's built-in JUnit reporter puts a describe() name on the enclosing testsuite.
-                # A repository can use its repo-relative test path as that name for file attribution.
-                parents = {child: suite for suite in root.iter("testsuite") for child in suite
-                           if "test_cmd_targeted" in cfg}
+                parents = {child: suite for suite in root.iter("testsuite") for child in suite} if targeting else {}
                 for tc in root.iter("testcase"):
-                    name = f"{tc.get('classname', '')}::{tc.get('name', '')}"
-                    source = tc.get("file")
-                    parent = parents.get(tc)
-                    while not source and parent is not None:
-                        suite = parent.get("name", "")
-                        if Path(suite).suffix.lower() in CODE_EXT and (ROOT / suite).is_file():
-                            source = suite
-                            name = f"{suite}::{tc.get('name', '')}"
-                        parent = parents.get(parent)
-                    if "test_cmd_targeted" in cfg and (name in results or not tc.get("name")):
-                        raise ET.ParseError(f"missing or duplicate JUnit test identity: {name}")
+                    if targeting:
+                        name, source = targeted_junit_identity(tc, parents)
+                        if name in results or not tc.get("name"):
+                            raise ET.ParseError(f"missing or duplicate JUnit test identity: {name}")
+                    else:
+                        name = f"{tc.get('classname', '')}::{tc.get('name', '')}"
+                        source = tc.get("file")
                     if source:
                         where[name] = source
                     outcome = "passed"
@@ -4759,11 +4798,19 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
             # An existing test that already skipped before the task (a platform skip, #56) may keep skipping.
             rg_ids = set(rg_meta.get("tests", []))
             baseline = baseline_tests() or set()
+            baseline_paths = {}
             skips_ok = set(rg_meta.get("existing_skipped", []))
             if files is not None:
                 rg_ids = set(rg_meta["story_tests"])
-                baseline = {n for n, f in regression_report_files(cfg, dict.fromkeys(baseline), {}).items()
-                            if f in files}
+                saved_paths = baseline_sources()
+                inferred = regression_report_files(cfg, dict.fromkeys(baseline - saved_paths.keys()), {})
+                baseline_paths = {**where, **inferred, **saved_paths}
+                unknown = sorted(baseline - baseline_paths.keys())
+                if unknown:
+                    green = False
+                    fails.append(f"Green gate: cannot attribute {len(unknown)} existing baseline test(s) to files: "
+                                 + ", ".join(unknown[:5]))
+                baseline = {n for n in baseline if baseline_paths.get(n) in files}
             if targeting:
                 skips_ok.update((baseline_skipped() or set()) - set(rg_meta.get("red_reported", [])))
             for name in sorted(rg_ids | baseline | (set(results) if targeting else set())):
@@ -4786,6 +4833,11 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
                     product_failure |= outcome == "skipped"
                     failed_tests.add(name)
                     fails.append(f"Green gate: {what} is {outcome}: {name}")
+                elif name in baseline_paths and name in baseline and where.get(name) != baseline_paths[name]:
+                    green = False
+                    product_failure |= rc == 0
+                    failed_tests.add(name)
+                    fails.append(f"Green gate: existing test {name} no longer reports from {baseline_paths[name]}")
             if targeting:
                 for name, path in rg_meta.get("story_tests", {}).items():
                     if name in results and where.get(name) != path:
@@ -4974,14 +5026,18 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
 def baseline_json(source: str, *, scoped: bool = False):
     passing = {n for n, o in LAST_RESULTS.items() if o == "passed"}
     skipped = {n for n, o in LAST_RESULTS.items() if o == "skipped"}
+    cfg = load_config()
+    where = regression_report_files(cfg, LAST_RESULTS, LAST_FILES) if LAST_FILES or "test_cmd_targeted" in cfg else {}
     if scoped:
         # Keep the next task's inherited regression obligations. The verdict's own
         # evidence separately identifies exactly which tests ran on this revision.
         passing.update((baseline_tests() or set()) - LAST_RESULTS.keys())
         skipped.update((baseline_skipped() or set()) - LAST_RESULTS.keys())
-    passing, skipped = sorted(passing), sorted(skipped)
-    return json.dumps({"source": source, "when": now(), "passing": passing, "skipped": skipped},
-                      indent=2) + "\n", passing
+        where = {**baseline_sources(), **where}
+    data = {"source": source, "when": now(), "passing": sorted(passing), "skipped": sorted(skipped)}
+    if where:
+        data["where"] = {n: where[n] for n in sorted((passing | skipped) & where.keys())}
+    return json.dumps(data, indent=2) + "\n", data["passing"]
 
 
 def ensure_baseline():
@@ -6154,10 +6210,7 @@ def regression_report_files(cfg: dict, results: dict, where: dict) -> dict:
         if not source and ("/" in classname or "\\" in classname) and Path(classname).suffix.lower() in CODE_EXT:
             source = classname
         if source:
-            try:
-                path = (ROOT / source.replace("\\", "/")).resolve().relative_to(ROOT).as_posix()
-            except (OSError, ValueError, RuntimeError):
-                continue
+            path = reported_test_path(source)
             if path in modules:
                 assigned[name] = path
             continue

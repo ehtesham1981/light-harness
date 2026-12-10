@@ -16,8 +16,8 @@ OTHER = "tests/test_other.py"
 
 @pytest.fixture
 def task(tmp_path_factory, tmp_path):
-    def build(mode, *, runner=None, story=T.TASK_TEST):
-        toy = S.task(tmp_path_factory.getbasetemp(), "fake-scoped-tfg", tmp_path / "task")
+    def build(mode, *, runner=None, story=T.TASK_TEST, flavour="fake-scoped-tfg"):
+        toy = S.task(tmp_path_factory.getbasetemp(), flavour, tmp_path / "task")
         if mode:
             toy.ok("set-status", "Plan")
             cfg = json.loads(toy.config.read_text(encoding="utf-8"))
@@ -238,6 +238,33 @@ REPORT_WITH_SOURCE = '''                source = mod.replace(".", "/") + ".py"
 def runner_with_report(write_case):
     prefix, suffix = S.FILES_RUNNER.split(REPORT_CASE)
     return prefix + write_case + suffix.split("\n", 1)[1]
+
+
+def test_scoped_baseline_case_may_not_disappear_from_a_file_based_report(task, monkeypatch):
+    flavour = "fake-file-report-tfg"
+    files = S._repo_files("fake")
+    files[APPROVED] += "\n\ndef test_second_case():\n    assert double(3) == 6\n"
+    report = REPORT_WITH_SOURCE.replace(
+        'if fn == "test_double" and os.path.exists(os.environ["LHT_ARGV"] + ".omitted"):',
+        'if fn == "test_double" and os.path.exists(os.getenv("LHT_ARGV", "") + ".omitted"):')
+    report = report.replace('quoteattr(mod), quoteattr(fn)', 'quoteattr("common"), quoteattr(fn)')
+    files["run_files.py"] = runner_with_report(report)
+    monkeypatch.setitem(S.FLAVOURS, flavour, S.FLAVOURS["fake-scoped-tfg"])
+    monkeypatch.setattr(S, "_repo_files", lambda kind: files)
+    toy = task("scoped", flavour=flavour)
+
+    toy.ok("verify")
+    T.write(toy.root / "argv.jsonl.omitted", "")
+    rc, out = toy.h("verify", extra={"LHT_CHECK": "after-omission"})
+    assert rc == 1 and "existing test (passed before this task) no longer runs: common::test_double" in out, out
+    assert invocations(toy) == [[APPROVED, STORY], [APPROVED, STORY]]
+
+    (toy.root / "argv.jsonl.omitted").unlink()
+    review(toy)
+    toy.ok("verdict", "pass")
+    where = S.gate_file(toy, "baseline.json")["where"]
+    assert where["common::test_double"] == APPROVED
+    assert where["common::test_other"] == OTHER
 
 
 @pytest.mark.parametrize("report_change, message", [
