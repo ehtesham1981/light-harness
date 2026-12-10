@@ -19,15 +19,15 @@ Parallel tasks share the machine (2.0):
 - A human can record a concurrency or timeout change after approval with `amend-config --task <name> --name "Full Name" --reason "..."` (human-only; audited; no re-approval or new red gate).
 - A suite past `suite_timeout` (default 3600 s) is killed with its process tree and fails the gate with exit 124. A killed run's lock or slot is taken over at once on every OS, and its orphaned suite is stopped.
 - Each run gets its own empty TEMP folder (`<drive>:\lh-tmp\…` on Windows, `$TMPDIR/lh/…` elsewhere), removed afterwards (one user per machine in this version; see the README).
-Verdict reuse (2.1):
-- `verdict pass` reuses an anchored pass with an unchanged key for the required scope, or runs fresh verification for a configured targeted task. In legacy tasks it refuses on missing or stale evidence unless the reviewer explicitly requests `verdict pass --fresh`.
+Plan-scoped regression and separate repository sweeps (2.4.0, #15):
+- With `test_cmd_targeted`, Build, Rework, and Review use targeted checks. An approved scoped plan names regression files to run alongside locked story tests. An approved full plan requires the full suite at final PASS. See [configuration and examples](../../docs/plan-regression.md).
+- `verdict pass` reuses eligible, audit-anchored evidence for the approved scope on the reviewed revision or runs the approved check for a configured targeted task. Legacy tasks require eligible full evidence or an explicit `verdict pass --fresh`.
+- Routine pytest discovery uses `tests/`. Run retained full sweeps separately with `python -m pytest -q -m sweep sweeps`. See the [inventory](../../docs/sweeps.md).
 Task-scoped sweeps:
-- Use [plan-scoped regression](../../docs/plan-regression.md) to configure targeted Build and Review checks. The reviewer recommends a verdict before the harness verifies the approved final scope on that revision.
 - Ordinary rules use focused tests, verification for the approved scope and independent review. A human opts in to a generated sweep with `BR-n [sweep]` in §8.4 and approves its generator, supported inputs, fallback, oracle, stage and runtime budget. The red gate locks its task files in `.light-harness/sweeps/`. `verify` checks the locked bytes, runs each sweep through `test_cmd_files` when due, and reports timeouts. The runner must write a JUnit report. An unchanged passing run can carry evidence from Build through Review. Existing approvals retain their original sweep and probe obligations.
 - Keep `.light-harness/` out of regression discovery. Use `BR-n [sweep] [in-suite]` for a cheap generated regression test in the tracked suite. Track every AC in the regression tests.
 - One sweep at a time per machine: every sweep pass, and every sweeper's script run with `light-harness sweep-run -- <command…>`, takes the machine-wide sweep lock. `parallel` is still accepted but no longer fans sweepers or probes out.
 - Each saved probe becomes a tracked regression test before PASS (`probe promote <id> --test <path>`), or a human waives it (`probe waive <id> --reason "..."`, human-only); `verdict pass` and `finish-task` refuse until then.
-- This repository keeps full generated sweeps under `sweeps/`. Run them with `python -m pytest -q -m sweep sweeps`, as the dedicated CI job does. Routine discovery uses `tests/` and includes focused coverage. See [the inventory](../../docs/sweeps.md).
 Docs alignment (2.3.1, #65):
 - No engine change. The README, session rules and contract template now describe 2.3.0 behaviour: opt-in sweeps, scope/impact findings that block PASS even at Low, human-accepted Follow-ups from round 3, the stale approval prompt refusal and `test_file_globs`. Bumped so installed copies of 2.3.0 pick up the new rules and template.
 Scoped red gate (2.2.0, #31):

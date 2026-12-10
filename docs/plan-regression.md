@@ -1,6 +1,6 @@
 # Plan-scoped regression
 
-Set `test_cmd_targeted` before plan approval to use targeted verification. Give it exactly one standalone
+Available in Light Harness 2.4.0. Set `test_cmd_targeted` before plan approval to use targeted verification. Give it exactly one standalone
 `{files}` argument. Targeted and full commands share `junit_arg`, `junit_path`, the run slot, and timeouts.
 `test_cmd_files` still controls scoped red gates and task-local sweeps. Keep test identities consistent
 across the configured commands so verification can find the tests locked at the red gate.
@@ -74,5 +74,7 @@ verification inputs. A full plan needs full evidence. A product failure
 records verification evidence and sends the task to Rework. An interrupted runner leaves Review pending
 for retry on the same revision. A changed candidate goes through verification and review again.
 
-`verify --full` requests full verification with reuse. `verify --fresh` always runs the full suite.
-Tasks without `test_cmd_targeted` use their existing full-verification workflow.
+`verify --full` requests full verification with reuse. `verify --fresh` forces a fresh full run.
+`verdict pass --fresh` bypasses reuse for the approved verdict scope. It runs the full suite for a full
+plan and the scoped tests for a scoped plan. Tasks without `test_cmd_targeted` use their existing
+full-verification workflow.
