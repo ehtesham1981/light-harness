@@ -44,8 +44,10 @@ def opt_in(br, stage, budget):
             f"  - Budget (seconds): {budget}\n")
 
 
-def issue60_build(base, tmp_path, entries):
+def issue60_build(base, tmp_path, entries, *, full_plan=False):
     toy = T.clone(T.chain(base)["plan"], tmp_path / "t", base)
+    if full_plan:
+        entries += "- Regression: full\n"
     T.edit(toy.contract, "- BR-1: <rule, stated precisely enough to test>",
            S.RULES + "\n" + S.RULES.replace("BR-1 [Invariant]", "BR-2 [Preservation]"),
            "- AC-1 → <unit / integration test description, examples used>", "- AC-1 → test_ac1\n" + entries)
@@ -55,6 +57,8 @@ def issue60_build(base, tmp_path, entries):
         toy.git("commit", "-qm", "install targeted runner")
         cfg = json.loads(toy.config.read_text(encoding="utf-8"))
         cfg["test_cmd_files"] = ["python3", "run_files.py", "{files}"]
+        if full_plan:
+            cfg["test_cmd_targeted"] = cfg["test_cmd_files"]
         toy.config.write_text(json.dumps(cfg), encoding="utf-8")
     rc, out = toy.human("approve", "--name", "Human Approver")
     assert rc == 0, out
@@ -116,6 +120,25 @@ def test_issue60_review_sweep_timeout_refuses_pass(base, tmp_path):
     assert rc != 0 and "BR-1 timed out after 1 s in Review" in out, out
     rc, out = toy.h("verdict", "pass")
     assert rc != 0 and "no passing" in out, out
+
+
+def test_targeted_review_sweep_failure_invalidates_a_cached_full_pass(base, tmp_path):
+    toy = issue60_build(base, tmp_path, opt_in("BR-1", "Review", 30), full_plan=True)
+    S.write_sweep(toy, text=S.sweep_text().replace(
+        'os.environ.get("LHT_SWEEP_FAIL")', 'os.path.exists(os.environ["LHT_SWEEP_LOG"] + ".fail")'))
+    toy.ok("redgate")
+    toy.code(T.IMPL)
+    toy.ok("set-status", "Review")
+    T.edit(toy.contract, "- [ ] AC-1", "- [x] AC-1")
+    start = len(toy.suite_records())
+    toy.ok("verify", "--full")
+    T.write(toy.extra_env["LHT_SWEEP_LOG"] + ".fail", "")
+    rc, out = toy.h("verify")
+    assert rc == 1 and "cached, key" in out and "BR-1 failed in Review" in out, out
+    rc, out = toy.h("verdict", "pass")
+    assert rc == 1 and toy.status() == "Rework", out
+    scopes = [e["scope"] for e in toy.suite_records()[start:] if e.get("cache") != "hit"]
+    assert scopes == ["full", "sweep", "sweep", "full", "sweep"]
 
 
 def test_issue60_review_does_not_anchor_untrusted_build_evidence(base, tmp_path):

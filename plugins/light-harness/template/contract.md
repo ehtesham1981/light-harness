@@ -116,7 +116,9 @@ Map every AC to focused regression tests. For a high-risk rule the human chooses
   - Budget (seconds): 60
 ```
 
-Use `Build` or `Review` for the stage. Put each rule's exploratory tests in its own test files under `.light-harness/sweeps/` and configure `test_cmd_files`. The red gate locks the files. Verification runs the sweep at the approved stage, reports a timeout, and reuses eligible passing evidence. For a cheap generated test in the tracked suite, use `BR-n [sweep] [in-suite]` with its generator and oracle. Ordinary rules use focused tests, full regression verification and independent review. Keep the `<!-- sweep-policy: opt-in -->` marker inside the test strategy block when editing the plan's Markdown.
+Use `Build` or `Review` for the stage. Put each rule's exploratory tests in its own test files under `.light-harness/sweeps/` and configure `test_cmd_files`. The red gate locks the files. Verification runs the sweep at the approved stage, reports a timeout, and reuses eligible passing evidence. For a cheap generated test in the tracked suite, use `BR-n [sweep] [in-suite]` with its generator and oracle. Keep the `<!-- sweep-policy: opt-in -->` marker inside the test strategy block when editing the plan's Markdown.
+
+If `test_cmd_targeted` is configured, include one top-level `- Regression: scoped` or `- Regression: full` in the block below. For scoped regression, list approved runnable test files as indented bullets with backticked repo-relative paths. Include downstream tests identified by §7.3. Locked story tests are included automatically, so the list can be empty. Changing the approved regression scope requires reapproval.
 <!-- harness:test-strategy -->
 <!-- sweep-policy: opt-in -->
 - AC-1 → <unit / integration test description, examples used>

@@ -22,7 +22,9 @@ You are running **/light-harness:task-plan**.
 4. **Open questions.** If §6 has questions that need a human, ask them now: at most 3 questions per message, each phrased as what the user will experience, with a concrete example and a recommended default. Let the human confirm the defaults in one pass, replying with corrections only. Record each answer in §6; record a default the human leaves unchanged as `<question> — <answer> (default accepted)`. On a `small` task §6 holds at most 5 questions; the explorer decides the rest and lists them under `Assumptions:` in §7.1, which the human sees at approval. If an answer changes rules, examples or ACs, update §2–§4 (with the human's confirmation) and have the explorer revise the plan.
    - When the human confirms an `[Invariant]` or `[Preservation]` rule, write its supported `Input space:` and safe fallback under `Otherwise:` in §2, along with `Oracle:`, `Unacceptable failure:` and `Allowed changes:`. Plan focused boundary and failure tests. Ask the human to opt in when a named high-risk rule warrants a generated sweep; record its generator, supported inputs, fallback, oracle, stage and budget in §8.4. Changes to approved behavior go through Plan and fresh human approval.
 
-5. Run `light-harness set-status Plan --task <name>`.
+5. If `test_cmd_targeted` is configured, use the §7.3 impact analysis to propose one §8.4 regression mode. Use `- Regression: full` for full regression or `- Regression: scoped` with indented bullets containing backticked runnable repo-relative test paths. Include affected downstream consumers. The locked story tests are automatic. Reapprove the plan when its regression scope changes.
+
+   Run `light-harness set-status Plan --task <name>`.
 
 6. **Present the plan for approval.** Include: scope (files), interfaces, numbered steps with ACs, top risks and mitigations, impact and rollback, the test strategy per AC, and any config change needed for a non-Python stack. Then tell the human:
 

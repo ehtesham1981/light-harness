@@ -393,9 +393,10 @@ def test_ac6_single_decision_point_verdict():
     calls = _calls_to(cv, "verify")
     assert len(calls) == 1, f"cmd_verdict calls verify {len(calls)}x"
     kw = {k.arg: k.value for k in calls[0].keywords}
-    assert not calls[0].args and set(kw) == {"fresh", "require_anchor"}, ast.dump(calls[0])
+    assert not calls[0].args and set(kw) == {"fresh", "require_anchor", "final"}, ast.dump(calls[0])
     assert ast.dump(kw["fresh"]) == ast.dump(ast.parse("args.fresh", mode="eval").body), ast.dump(kw["fresh"])
     assert isinstance(kw["require_anchor"], ast.Constant) and kw["require_anchor"].value is True
+    assert isinstance(kw["final"], ast.Name) and kw["final"].id == "targeting"
     assert not [k for n in ast.walk(cv) if isinstance(n, ast.Call) for k in n.keywords
                 if k.arg == "fresh" and isinstance(k.value, ast.Constant) and k.value.value is True]
     used = _names(cv) & {"load_reuse", "stored_reuse", "reuse_key", "reuse_parts", "reuse_anchored"}
@@ -418,7 +419,7 @@ def test_ac6_single_decision_point_verdict():
         for i, st in enumerate(body):
             if isinstance(st, ast.Expr) and _calls_to(st, "store_reuse"):
                 follows.append(ast.dump(body[i + 1]) if i + 1 < len(body) else None)
-    assert follows == [ast.dump(ast.parse("anchor_reuse(key, results, sweep_results)").body[0])], follows
+    assert follows == [ast.dump(ast.parse("anchor_reuse(key, results, sweep_results, **evidence)").body[0])], follows
 
     callers = {name for name, fn in fns.items() if _calls_to(fn, "load_reuse")}
     assert callers == {"verify_reuse_decision", "reuse_report"}, callers
