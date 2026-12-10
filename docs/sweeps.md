@@ -1,5 +1,7 @@
 # Light Harness's own generated sweeps
 
+Light Harness 2.4.0 moved the repository’s full generated sweeps into `sweeps/` (#15).
+
 Routine discovery uses `tests/`. This applies to `python -m pytest -q tests` and bare
 `python -m pytest`. Run the full generated sweeps with `python -m pytest -q -m sweep sweeps`, as the
 dedicated CI job does.
