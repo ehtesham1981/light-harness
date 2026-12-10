@@ -108,14 +108,9 @@ def _rv20_expected(err, role, form):
     return True
 
 
-def test_rv20_open_errors_mean_exists_sweep(monkeypatch, tmp_path):
-    """BR-2 [sweep] RV-20: generator: OpenProcess error {87, 5, and 11 others: generic, resource, quota,
-    handle, unknown} × record role {lock, slot, run-folder owner of this user, of another user, without a
-    user} × record form {with a start, legacy (no start), start ""}. Oracle: only 87 means no such process;
-    5 is a process this user can't open (BR-2's denied rule); every other error means the process exists
-    with an unknown start, so the holder stays alive (BR-2 `Otherwise:`, R-2)."""
+def _rv20_open_errors_mean_exists(monkeypatch, tmp_path, cases):
     diffs, n = [], 0
-    for err, role, form in itertools.product(ERRORS, ROLES, FORMS):
+    for err, role, form in cases:
         n += 1
         k32 = FakeK32(err)
         monkeypatch.setattr(H, "proc_start", lambda pid, k32=k32: H._start_windows(pid, k32=k32))
@@ -143,22 +138,21 @@ def test_rv20_open_errors_mean_exists_sweep(monkeypatch, tmp_path):
     assert not diffs, "\n  ".join(diffs[:12])
 
 
+def test_rv20_open_errors_mean_exists_regression(monkeypatch, tmp_path):
+    _rv20_open_errors_mean_exists(monkeypatch, tmp_path, [(87, "lock", "with-start"), (5, "slot", "with-start"),
+                                (5, "owner-other", "with-start"), (8, "lock", "with-start")])
+
+
 # ---------------------------------------------------------------- RV-23: slot release that fails
 
 FAILS = [0, 1, 3, 10, 1000]  # release unlink failures in a row (1000: never succeeds)
 
 
-@pytest.mark.parametrize("slots", [1, 2])
-def test_rv23_release_failure_never_blocks_sweep(hroot, monkeypatch, slots):
-    """BR-5 [sweep] RV-23: generator: the release unlink fails {0, 1, 3, 10 times, always} × slot count {1, 2}
-    × the next claim {this process right after, this process from two threads at once, another process}.
-    Oracle: a finished holder never blocks: this process's next claims enter at once (a leftover record of
-    its own counts as dead, or the retried release removed it), another process enters once this one exits,
-    and live holders never exceed the slot count."""
+def _rv23_release_failure_never_blocks(hroot, monkeypatch, slots, failures):
     monkeypatch.setattr(H, "slot_count", lambda: slots)
     real_unlink = Path.unlink
     diffs = []
-    for fails in FAILS:
+    for fails in failures:
         left = {"n": fails}
 
         def flaky(self, missing_ok=False, left=left):
@@ -214,6 +208,11 @@ def test_rv23_release_failure_never_blocks_sweep(hroot, monkeypatch, slots):
     assert not diffs, "\n  ".join(diffs)
 
 
+@pytest.mark.parametrize("slots", [1, 2])
+def test_rv23_release_failure_never_blocks_regression(hroot, monkeypatch, slots):
+    _rv23_release_failure_never_blocks(hroot, monkeypatch, slots, [1, 1000])
+
+
 # ---------------------------------------------------------------- RV-18: files outside the run folder
 
 def _acl(path) -> str:
@@ -265,18 +264,11 @@ def _unblock(sub: Path):
                 pass
 
 
-@pytest.mark.parametrize("blocker", _blockers())
-def test_rv18_outside_file_unchanged_sweep(hroot, blocker):
-    """BR-9 [sweep] RV-18: generator: an outside file hard-linked into the run folder's TEMP (as a local git
-    clone does) × its attributes {read-only, writable} × its permissions {inherited, explicit owner-only}
-    × where the link sits {top of TEMP, under a subfolder} × what stops the first delete {none, deny entries,
-    a file held open; POSIX: unwritable folders} × run end {normal, start-up clean-up of a killed run}.
-    Oracle (BR-9 `Otherwise:`): the outside file's content, attributes and permissions are exactly as
-    before; the run folder goes, or stays only while something in it can't be removed."""
+def _rv18_outside_file_unchanged(hroot, blocker, cases):
     outside_dir = hroot.tmp / "outside"
     outside_dir.mkdir()
     diffs, n = [], 0
-    for ro, explicit, deep, killed in itertools.product([True, False], [True, False], [True, False], [False, True]):
+    for ro, explicit, deep, killed in cases:
         n += 1
         f = outside_dir / f"o{n}.txt"
         f.write_text(f"data {n}")
@@ -334,6 +326,11 @@ def test_rv18_outside_file_unchanged_sweep(hroot, blocker):
     assert not diffs, "\n  ".join(diffs[:8])
 
 
+@pytest.mark.parametrize("blocker", _blockers()[:2])
+def test_rv18_outside_file_unchanged_regression(hroot, blocker):
+    _rv18_outside_file_unchanged(hroot, blocker, [(True, True, True, False), (False, False, False, True)])
+
+
 # ---------------------------------------------------------------- RV-19: run folders private
 
 OTHERS = ["S-1-5-11", "S-1-5-32-545", "S-1-1-0"]  # Authenticated Users, Users, Everyone
@@ -347,13 +344,7 @@ def _open_to_others(path) -> bool:
     return any(nm in out and "DENY" not in line for line in out.splitlines() for nm in names if nm in line)
 
 
-@pytest.mark.parametrize("grant", OTHERS if NT else ["mode-777"])
-def test_rv19_run_folder_private_sweep(hroot, grant):
-    """BR-9 [sweep] RV-19: generator: a run root that grants another principal access {Authenticated Users
-    Modify, Users Modify, Everyone Modify, all inheritable; POSIX: a root of mode 777} × run kind {suite,
-    probe} × what the suite makes inside {a file, a subfolder, a file in the subfolder}. Oracle (BR-8: the
-    user's TEMP is private outside the run as at base): the run folder and everything made in it can be
-    opened only by this user (plus SYSTEM and Administrators on Windows)."""
+def _rv19_run_folder_private(hroot, grant):
     hroot.root.mkdir(parents=True, exist_ok=True)
     if NT:
         subprocess.run(["icacls", str(hroot.root), "/grant", f"*{grant}:(OI)(CI)(M)"], capture_output=True)
@@ -371,3 +362,8 @@ def test_rv19_run_folder_private_sweep(hroot, grant):
                     diffs.append(f"{grant} × {'suite' if not suffix else 'probe'}: {p.relative_to(d.parent)} is open to others")
     print(f"RV-19 sweep ({grant}): {len(diffs)} differ")
     assert not diffs, "\n  ".join(diffs)
+
+
+@pytest.mark.parametrize("grant", OTHERS[:1] if NT else ["mode-777"])
+def test_rv19_run_folder_private_regression(hroot, grant):
+    _rv19_run_folder_private(hroot, grant)

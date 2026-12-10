@@ -27,7 +27,7 @@ Task-scoped sweeps:
 - Keep `.light-harness/` out of regression discovery. Use `BR-n [sweep] [in-suite]` for a cheap generated regression test in the tracked suite. Track every AC in the regression tests.
 - One sweep at a time per machine: every sweep pass, and every sweeper's script run with `light-harness sweep-run -- <command…>`, takes the machine-wide sweep lock. `parallel` is still accepted but no longer fans sweepers or probes out.
 - Each saved probe becomes a tracked regression test before PASS (`probe promote <id> --test <path>`), or a human waives it (`probe waive <id> --reason "..."`, human-only); `verdict pass` and `finish-task` refuse until then.
-- This repo's own slow generated sweeps carry `@pytest.mark.sweep` and run with `python -m pytest -m sweep tests` (CI's `sweeps` job); the default `python -m pytest tests` keeps fast sampled cases for each (docs/sweeps.md).
+- This repository keeps full generated sweeps under `sweeps/`. Run them with `python -m pytest -q -m sweep sweeps`, as the dedicated CI job does. Routine discovery uses `tests/` and includes focused coverage. See [the inventory](../../docs/sweeps.md).
 Docs alignment (2.3.1, #65):
 - No engine change. The README, session rules and contract template now describe 2.3.0 behaviour: opt-in sweeps, scope/impact findings that block PASS even at Low, human-accepted Follow-ups from round 3, the stale approval prompt refusal and `test_file_globs`. Bumped so installed copies of 2.3.0 pick up the new rules and template.
 Scoped red gate (2.2.0, #31):

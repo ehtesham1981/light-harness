@@ -369,15 +369,7 @@ def _plant(root: Path, live_pid: int, live_tok: str, dead_pid: int, dead_tok: st
             "keep": keep}
 
 
-def test_br9_cleanup_sweep(hroot, monkeypatch, tmp_path):
-    """AC-5 BR-9 [sweep] BR-8: full cross product of outcome {pass, fail, timeout, exception raised in the harness
-    after the suite starts, harness child killed hard (cleaned by the next run of another task)} x folder
-    contents {empty, 60 files, nested 5 levels, read-only files} = 20 cases, each with a live run's folder
-    (owner: a live child, right start), a dead run's folder (owner: an exited child), a dead run's folder
-    without an owner file, and entries the rule doesn't recognise (`notes`, `ghost-12ab`, `x-<pid>-q1`, a
-    file `stray-<pid>`) under the root. Oracle: after the run (or after the next run for a killed one) the
-    run's folder and owner file don't exist, the dead runs' folders are gone, and the live run's folder,
-    its owner file and the unrecognised entries are untouched."""
+def _br9_cleanup(hroot, monkeypatch, tmp_path, cases):
     other = T.mini_repo(tmp_path / "other-repo")
     live = T.sleeper(600)
     c = T.sleeper(60)
@@ -387,7 +379,6 @@ def test_br9_cleanup_sweep(hroot, monkeypatch, tmp_path):
     dead_pid = c.pid
     live_tok = H.proc_start(live.pid)
     diffs, orphans = [], []
-    cases = [(o, k) for o in OUTCOMES for k in CONTENTS]
     try:
         for i, (outcome, contents) in enumerate(cases):
             root = tmp_path / f"root{i}"
@@ -444,3 +435,7 @@ def test_br9_cleanup_sweep(hroot, monkeypatch, tmp_path):
             T.kill_pid(pid)
     print(f"BR-9 sweep: {len(diffs)} of {len(cases)} cases differ from the oracle")
     assert not diffs, f"{len(diffs)} of {len(cases)} differ; first ones:\n  " + "\n  ".join(diffs[:8])
+
+
+def test_br9_cleanup_regression(hroot, monkeypatch, tmp_path):
+    _br9_cleanup(hroot, monkeypatch, tmp_path, list(zip(OUTCOMES, [*CONTENTS, "read-only"])))

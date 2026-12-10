@@ -102,15 +102,10 @@ def test_ac4_empty_metrics():
     assert TABLE_HEADER not in text
 
 
-def test_ac4_br7_sweep_matches_base(monkeypatch):
-    """AC-4 BR-7 [sweep]: every existing `metrics` figure (kpis JSON, repo view, task views) equals the
-    base commit's on the same data, over task status x event family x suite records mixed in x task count
-    (385 scenarios, tests/metrics_scenarios.py). Allowed changes: only the new suite-run figures, which
-    are 0 / — / 0 for tasks that own no suite records."""
+def _ac4_br7_matches_base(monkeypatch, select):
     monkeypatch.setattr(telemetry, "_iso", MS.fixed_iso)
     golden = json.loads(GOLDEN.read_text(encoding="utf-8"))["scenarios"]
-    scs = MS.scenarios()
-    assert sorted(golden) == sorted(s["name"] for s in scs), "golden file out of step with the scenarios"
+    scs = select(MS.scenarios())
     diffs = []
     for sc in scs:
         name, base = sc["name"], golden[sc["name"]]
@@ -153,3 +148,7 @@ def test_ac4_br7_sweep_matches_base(monkeypatch):
             diffs.append((name, problems))
     head = "\n".join(f"  {n}: {'; '.join(p)}" for n, p in diffs[:5])
     assert not diffs, f"{len(diffs)} of {len(scs)} scenarios differ from the base commit; first few:\n{head}"
+
+
+def test_ac4_br7_matches_base_regression(monkeypatch):
+    _ac4_br7_matches_base(monkeypatch, lambda cases: [cases[i] for i in (0, 1, len(cases) // 2, len(cases) - 1)])

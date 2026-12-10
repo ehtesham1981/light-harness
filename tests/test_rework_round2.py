@@ -93,13 +93,9 @@ def _expected(raw: bytes) -> dict:
     return d if isinstance(d, dict) else {}
 
 
-def test_rv11_read_record_never_raises_sweep(tmp_path):
-    """BR-9 [sweep] RV-11: generator: record bytes {empty, lone and truncated UTF-8 lead bytes, surrogates,
-    5-byte forms, NULs, BOMs, the record in UTF-16/UTF-32/cp1252, non-ASCII digits, deep nesting, huge and
-    non-finite numbers, non-object JSON} plus 160 seeded random byte strings. Oracle: read_record never
-    raises and returns what `_expected` gives."""
+def _rv11_read_record_never_raises(tmp_path, contents):
     diffs = []
-    for i, raw in enumerate(_contents()):
+    for i, raw in enumerate(contents):
         p = tmp_path / f"rec-{i}"
         p.write_bytes(raw)
         try:
@@ -111,8 +107,12 @@ def test_rv11_read_record_never_raises_sweep(tmp_path):
         if not isinstance(got, dict) or json.dumps(got, sort_keys=True, default=str) != \
                 json.dumps(exp, sort_keys=True, default=str):
             diffs.append(f"{raw[:24]!r}: {got!r:.60} != {exp!r:.60}")
-    print(f"RV-11 read_record sweep: {len(_contents())} contents, {len(diffs)} differ")
+    print(f"RV-11 read_record sweep: {len(contents)} contents, {len(diffs)} differ")
     assert not diffs, "\n  ".join(diffs[:10])
+
+
+def test_rv11_read_record_never_raises_regression(tmp_path):
+    _rv11_read_record_never_raises(tmp_path, [b"", b"\xff", b"[" * 100000, b'{"pid": 2147483648}', b'{"since": Infinity}', b'{"pid": 5}'])
 
 
 BAD = [b"\xff", b"\x80junk", b"\xc3", '{"pid": 5}'.encode("utf-16"), b"[" * 100000,
@@ -120,13 +120,7 @@ BAD = [b"\xff", b"\x80junk", b"\xc3", '{"pid": 5}'.encode("utf-16"), b"[" * 1000
        "²".encode(), b"{\"pid\": 5, \"start\": \"\xff\"}"]
 
 
-@pytest.mark.parametrize("raw", BAD, ids=[f"c{i}" for i in range(len(BAD))])
-@pytest.mark.parametrize("role", ["owner", "slot", "lock"])
-def test_rv11_bad_record_doesnt_stop_runs_sweep(hroot, dead_pid, role, raw):
-    """BR-9 [sweep] RV-11: generator: record role {run-folder owner, machine slot, task run lock} × record
-    bytes {undecodable, UTF-16, deep nesting, out-of-range pids, a BOM, non-ASCII digit, bad start}.
-    Oracle: nothing raises; a record with no usable pid counts as a dead holder: the dead run's folder is
-    removed, the slot is freed and taken, the lock is taken over."""
+def _rv11_bad_record_doesnt_stop_runs(hroot, dead_pid, role, raw):
     if role == "owner":
         hroot.root.mkdir(parents=True, exist_ok=True)
         d = hroot.root / f"other-{dead_pid}"
@@ -154,13 +148,13 @@ def test_rv11_bad_record_doesnt_stop_runs_sweep(hroot, dead_pid, role, raw):
             H.HELD_LOCK.clear()
 
 
-@pytest.mark.parametrize("pid", [0, -1, 2 ** 31, 2 ** 32 + 7, 2 ** 63, 10 ** 30, -(2 ** 40)])
-@pytest.mark.parametrize("where", ["owner", "name", "holder"])
-def test_rv11_out_of_range_pid_sweep(hroot, dead_pid, pid, where):
-    """BR-9 [sweep] RV-11: generator: pid {0, negative, just past 32 bits, 64-bit, huge, hugely negative} ×
-    where it sits {owner record, run folder's name, a lock or slot holder's record}. Oracle: never raises;
-    it isn't a live process: an owner with it falls back to the name's (dead) pid, a folder named with it is
-    removed, a holder with it is dead."""
+@pytest.mark.parametrize("raw", [BAD[i] for i in (0, 4, 6)])
+@pytest.mark.parametrize("role", ["owner", "slot", "lock"])
+def test_rv11_bad_record_doesnt_stop_runs_regression(hroot, dead_pid, role, raw):
+    _rv11_bad_record_doesnt_stop_runs(hroot, dead_pid, role, raw)
+
+
+def _rv11_out_of_range_pid(hroot, dead_pid, pid, where):
     hroot.root.mkdir(parents=True, exist_ok=True)
     if where == "owner":
         d = hroot.root / f"other-{dead_pid}"
@@ -179,6 +173,12 @@ def test_rv11_out_of_range_pid_sweep(hroot, dead_pid, pid, where):
     else:
         assert H.holder_alive(pid, "1") is False
         assert H.holder_alive(pid, None) is False
+
+
+@pytest.mark.parametrize("pid", [0, -1, 2**31])
+@pytest.mark.parametrize("where", ["owner", "name", "holder"])
+def test_rv11_out_of_range_pid_regression(hroot, dead_pid, pid, where):
+    _rv11_out_of_range_pid(hroot, dead_pid, pid, where)
 
 
 # ---------------------------------------------------------------- RV-12: start token and environment
@@ -204,13 +204,7 @@ def _envs(n: int = 120):
     return combos[:n]
 
 
-def test_rv12_ps_start_token_independent_of_reader_env_sweep(monkeypatch, tmp_path):
-    """BR-9 [sweep] RV-12: generator: the harness process's TZ {unset, UTC, three zones, a path, garbage} ×
-    locale value {unset, C, POSIX, two locales, garbage} × locale variable {LANG, LC_ALL, LC_TIME,
-    LANGUAGE} × ps's own variables {none, PS_FORMAT, PS_PERSONALITY}; 120 stratified combinations. Each
-    runs the real `_run_ps` with a fake ps that prints a token from the environment it was started with,
-    as `ps -o lstart=` formats by it. Oracle: every environment gives the same token, and ps sees TZ=UTC
-    and LC_ALL=C."""
+def _rv12_ps_start_token_independent_of_reader_env(monkeypatch, tmp_path, environments):
     fake = tmp_path / "fake_ps.py"
     fake.write_text(FAKE_PS)
     real_run = subprocess.run
@@ -222,7 +216,7 @@ def test_rv12_ps_start_token_independent_of_reader_env_sweep(monkeypatch, tmp_pa
 
     monkeypatch.setattr(H.subprocess, "run", run)
     tokens = {}
-    for tz, loc, var, ps_i in _envs():
+    for tz, loc, var, ps_i in environments:
         with monkeypatch.context() as m:
             for k in ["TZ", "LANGUAGE", "PS_FORMAT", "PS_PERSONALITY"] + \
                      [k for k in os.environ if k == "LANG" or k.startswith("LC_")]:
@@ -240,6 +234,11 @@ def test_rv12_ps_start_token_independent_of_reader_env_sweep(monkeypatch, tmp_pa
     assert len(distinct) == 1, sorted(distinct)[:6]
     assert all(e and e.get("TZ") == "UTC" and e.get("LC_ALL") == "C" for e in seen_env)
     assert not any(k.startswith("PS_") or k == "LANGUAGE" for e in seen_env for k in e)
+
+
+def test_rv12_ps_start_token_independent_of_reader_env_regression(monkeypatch, tmp_path):
+    _rv12_ps_start_token_independent_of_reader_env(monkeypatch, tmp_path, [(None, None, "LANG", 0), ("Asia/Karachi", "de_DE.UTF-8", "LC_TIME", 1),
+                                   ("garbage+3", "xx_YY.bogus", "LANGUAGE", 2)])
 
 
 def test_rv12_ps_env_keeps_the_rest(monkeypatch):
@@ -297,21 +296,14 @@ OWNERS = ["none", "dead-owner", "live-owner", "damaged-owner"]
 SUFFIXES = ["", "-p3", "-r2", "-p1-r4"]
 
 
-def test_rv8_entry_in_a_runs_place_sweep(hroot, dead_pid, tmp_path):
-    """BR-9 [sweep] RV-8: generator: entry kind {empty, plain and read-only file, plain, nested and read-only
-    folder, link to a folder; on POSIX also a link to a file, a dangling link, a FIFO} × owner file {none,
-    a dead run's, a live run's, damaged bytes} × the pid in the name {dead, this live process} × name suffix
-    {none, -p3, -r2, -p1-r4}. Oracle: the run is dead by its owner record, or by the name's pid when there
-    is no usable owner; a dead run's entry is removed (with its owner) if it is a folder or a link, or if an
-    owner file sits next to it; a file with no owner, and every live run's entry, is kept; a link's target
-    is never touched."""
+def _rv8_entry_in_a_runs_place(hroot, dead_pid, tmp_path, cases):
     target = tmp_path / "target"
     target.mkdir()
     (target / "keep.txt").write_text("keep")
     hroot.root.mkdir(parents=True, exist_ok=True)
     me = {"pid": os.getpid(), "start": H.proc_start(os.getpid()) or ""}
     diffs, n = [], 0
-    for kind, owner, name_pid, suffix in itertools.product(_kinds(), OWNERS, ["dead", "live"], SUFFIXES):
+    for kind, owner, name_pid, suffix in cases:
         n += 1
         pid = dead_pid if name_pid == "dead" else os.getpid()
         name = f"case{n}-{pid}{suffix}"
@@ -344,3 +336,8 @@ def test_rv8_entry_in_a_runs_place_sweep(hroot, dead_pid, tmp_path):
             (target / "keep.txt").write_text("keep")
     print(f"RV-8 sweep: {n} cases, {len(diffs)} differ")
     assert not diffs, "\n  ".join(diffs[:10])
+
+
+def test_rv8_entry_in_a_runs_place_regression(hroot, dead_pid, tmp_path):
+    _rv8_entry_in_a_runs_place(hroot, dead_pid, tmp_path, [(kind, OWNERS[i % len(OWNERS)], "dead" if i % 2 else "live", SUFFIXES[i % len(SUFFIXES)])
+                                  for i, kind in enumerate(_kinds())])

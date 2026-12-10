@@ -90,13 +90,7 @@ class _Boom(Exception):
     pass
 
 
-def test_rv6_run_folder_removal_sweep(hroot, monkeypatch):
-    """BR-9 [sweep] RV-6 AC-5: generator: full product depth {40, 300, 420 chars} × ending {normal, error,
-    KeyboardInterrupt} × folder {suite, probe} × old same-name folder {none, removable, one that can't be
-    removed (deletes of it fail)} = 54 runs. Oracle (property): run_temp never raises an error of its own;
-    the body's exception comes out unchanged; the run gets a new, empty folder that isn't the stuck one;
-    after the run that folder and its owner file are gone; a removable old folder is gone; a stuck one is
-    left alone."""
+def _rv6_run_folder_removal(hroot, monkeypatch, cases):
     problems = []
     real_rm = H._rm_entry
     stuck_paths: set = set()
@@ -107,7 +101,7 @@ def test_rv6_run_folder_removal_sweep(hroot, monkeypatch):
         return real_rm(path)
 
     monkeypatch.setattr(H, "_rm_entry", rm_entry)
-    for depth, ending, kind, old in itertools.product(DEPTHS, ENDINGS, KINDS, OLD):
+    for depth, ending, kind, old in cases:
         case = f"depth={depth} ending={ending} kind={kind or 'suite'} old={old}"
         name = f"task-{os.getpid()}{kind}"
         hroot.root.mkdir(parents=True, exist_ok=True)
@@ -169,6 +163,10 @@ def test_rv6_run_folder_removal_sweep(hroot, monkeypatch):
     assert not problems, "\n".join(problems[:30])
 
 
+def test_rv6_run_folder_removal_regression(hroot, monkeypatch):
+    _rv6_run_folder_removal(hroot, monkeypatch, list(zip(DEPTHS, ENDINGS, KINDS * 2, OLD)))
+
+
 def test_rv6_long_path_folder_of_a_dead_run_removed_by_next_run(hroot):
     """BR-9 RV-6 AC-5: a dead run's folder holding a path past MAX_PATH is removed when another run starts."""
     child = T.sleeper(0)
@@ -184,14 +182,7 @@ def test_rv6_long_path_folder_of_a_dead_run_removed_by_next_run(hroot):
 
 
 # --- RV-7: live holder judged dead ------------------------------------------------------------------
-@pytest.mark.parametrize("failures,expect_record", [(0, True), (1, True), (3, True), (9, True), (10, False),
-                                                    (50, False)])
-@pytest.mark.parametrize("error", [PermissionError, OSError])
-def test_rv7_read_record_retries_transient_errors_sweep(tmp_path, monkeypatch, failures, error, expect_record):
-    """BR-2 [sweep] RV-7: generator: failed reads before a good one {0, 1, 3, 9, 10, 50} × error kind
-    {PermissionError (a sharing violation), other OSError}. Oracle: a record readable within the retry window
-    (fewer than 10 failures) is returned whole; past it, read_record gives {} without raising. A missing file
-    is {} at once (not retried)."""
+def _rv7_read_record_retries_transient_errors(tmp_path, monkeypatch, failures, error, expect_record):
     p = tmp_path / "lock"
     p.write_text(json.dumps({"pid": 4242, "start": "s"}), encoding="utf-8")
     real = Path.read_text
@@ -208,6 +199,12 @@ def test_rv7_read_record_retries_transient_errors_sweep(tmp_path, monkeypatch, f
     got = H.read_record(p)
     assert got == ({"pid": 4242, "start": "s"} if expect_record else {}), (failures, got)
     assert H.read_record(tmp_path / "missing") == {}
+
+
+@pytest.mark.parametrize("failures,expect_record", [(0, True), (9, True), (10, False)])
+@pytest.mark.parametrize("error", [PermissionError, OSError])
+def test_rv7_read_record_retries_transient_errors_regression(tmp_path, monkeypatch, failures, error, expect_record):
+    _rv7_read_record_retries_transient_errors(tmp_path, monkeypatch, failures, error, expect_record)
 
 
 RACE_HOLDER = r"""
@@ -249,11 +246,7 @@ print(taken, tries)
 """
 
 
-@pytest.mark.parametrize("takers", [1, 3])
-def test_rv7_live_lock_never_taken_while_rewritten_sweep(hroot, takers):
-    """BR-2 [sweep] RV-7: generator: one live holder rewriting its run lock (note_suite) as fast as it can for
-    as long as {1, 3} other processes call _take_lock on that lock (3 s each; the holder stays alive until
-    they're done). Oracle (property): while the holder is alive, no other process ever takes the lock."""
+def _rv7_live_lock_never_taken_while_rewritten(hroot, takers):
     lock = H.state_dir(create=True) / "base-lock-race"
     ready, stop = hroot.tmp / "ready", hroot.tmp / "stop"
     env = dict(os.environ)
@@ -270,6 +263,11 @@ def test_rv7_live_lock_never_taken_while_rewritten_sweep(hroot, takers):
         holder.kill()
     assert writes > 50, writes
     assert all(o and o[0] == "0" for o in outs), f"a live lock was taken: {outs} (holder wrote {writes} times)"
+
+
+@pytest.mark.parametrize("takers", [1])
+def test_rv7_live_lock_never_taken_while_rewritten_regression(hroot, takers):
+    _rv7_live_lock_never_taken_while_rewritten(hroot, takers)
 
 
 # --- RV-1: interrupt leaves runs running ------------------------------------------------------------
@@ -324,14 +322,7 @@ INTERRUPTS = {"ctrl-c": lambda: KeyboardInterrupt(), "sigterm": lambda: SystemEx
               "sighup": lambda: SystemExit(129)}
 
 
-@pytest.mark.parametrize("workers,n", [(2, 2), (2, 3), (3, 3), (3, 4)])
-@pytest.mark.parametrize("kind", sorted(INTERRUPTS))
-def test_rv1_interrupt_stops_every_probe_sweep(hroot, monkeypatch, workers, n, kind):
-    """BR-4 [sweep] RV-1: generator: interrupt kind {Ctrl-C (KeyboardInterrupt), SIGTERM and SIGHUP (the
-    SystemExit their handler raises)} × (probe workers, probes in the batch) {(2,2), (2,3), (3,3), (3,4)},
-    the interrupt arriving in the command's thread while every worker runs a probe. Oracle (property): the
-    interrupt comes out unchanged within a few seconds (probes sleep 60 s), every probe process started is
-    gone, and the run lock and slot are released."""
+def _rv1_interrupt_stops_every_probe(hroot, monkeypatch, workers, n, kind):
     pids_dir = hroot.tmp / f"pids-{kind}-{workers}-{n}"
     entries = _probe_batch(hroot, monkeypatch, workers, n, pids_dir)
     exc = INTERRUPTS[kind]()
@@ -349,6 +340,12 @@ def test_rv1_interrupt_stops_every_probe_sweep(hroot, monkeypatch, workers, n, k
     assert not alive_after, alive_after
     assert list(H.state_dir().glob("base-lock-*")) == []
     assert list(H.slot_dir().glob("slot-*.json")) == []
+
+
+@pytest.mark.parametrize("workers,n", [(2, 3)])
+@pytest.mark.parametrize("kind", sorted(INTERRUPTS))
+def test_rv1_interrupt_stops_every_probe_regression(hroot, monkeypatch, workers, n, kind):
+    _rv1_interrupt_stops_every_probe(hroot, monkeypatch, workers, n, kind)
 
 
 def test_rv1_ctrl_c_single_worker_stops_probe(hroot, monkeypatch):
@@ -382,16 +379,7 @@ ROOT_STATES = ["absent", "mine", "mine-open", "other-user", "other-user-sticky",
                "a-link"]
 
 
-@pytest.mark.parametrize("osname", ["nt", "posix"])
-@pytest.mark.parametrize("state", ROOT_STATES)
-def test_rv2_unusable_temp_root_sweep(hroot, monkeypatch, capsys, osname, state):
-    """BR-8 [sweep] RV-2: generator: OS branch {nt, posix} × state of the shared root {absent, this user's,
-    this user's and open to all, another user's, another user's but sticky and open to all (like /tmp),
-    not writable, a file in its place, a link in its place}; ownership and link-ness are faked through lstat
-    and getuid, writability through mkstemp. Oracle (property): a run never fails because of the root; its
-    folder is never under a root that is a link, a file, unwritable, or (posix) another user's root that
-    isn't sticky and open to all; a usable shared root is used as is, otherwise one warning names the
-    fallback, a private folder of this user's."""
+def _rv2_unusable_temp_root(hroot, monkeypatch, capsys, osname, state):
     usertemp = hroot.tmp / "usertemp"
     usertemp.mkdir(parents=True, exist_ok=True)
     shared = usertemp / ("lh-tmp" if osname == "nt" else "lh")
@@ -452,6 +440,12 @@ def test_rv2_unusable_temp_root_sweep(hroot, monkeypatch, capsys, osname, state)
         assert len(warn) == 1, out
 
 
+@pytest.mark.parametrize("osname", ["nt", "posix"])
+@pytest.mark.parametrize("state", ["absent", "other-user-sticky", "unwritable", "a-file"])
+def test_rv2_unusable_temp_root_regression(hroot, monkeypatch, capsys, osname, state):
+    _rv2_unusable_temp_root(hroot, monkeypatch, capsys, osname, state)
+
+
 # --- RV-4, RV-8, RV-9 ------------------------------------------------------------------------------
 def test_rv4_interrupted_wait_isnt_suite_time(hroot, monkeypatch):
     """BR-12 RV-4: a run interrupted while still waiting for a slot records the wait so far in wait_s, so
@@ -504,13 +498,7 @@ def test_rv8_link_in_a_dead_runs_place_is_unlinked(hroot, tmp_path, owner):
 OWNER_TEXTS = ["", "garbage", "[1, 2]", '{"start": "x"}', '{"pid": "%d"}', '{"pid": true}', '{"pid": -3}']
 
 
-@pytest.mark.parametrize("text", OWNER_TEXTS)
-@pytest.mark.parametrize("name_pid", ["dead", "live"])
-def test_rv9_damaged_owner_falls_back_to_name_pid_sweep(hroot, text, name_pid):
-    """BR-9 [sweep] RV-9: generator: owner file content {empty, garbage, a JSON list, no pid, pid as a
-    string, pid as a bool, a negative pid} × the pid in the folder's name {an exited process, this live
-    process}. Oracle: an owner record that doesn't parse is ignored and the folder's own pid decides: a
-    dead pid's folder is removed, a live pid's folder is kept."""
+def _rv9_damaged_owner_falls_back_to_name_pid(hroot, text, name_pid):
     if name_pid == "dead":
         c = T.sleeper(0)
         c.wait()
@@ -523,3 +511,9 @@ def test_rv9_damaged_owner_falls_back_to_name_pid_sweep(hroot, text, name_pid):
     (hroot.root / f"other-{pid}.owner").write_text(text.replace("%d", str(pid)))
     H.sweep_temp_root(hroot.root)
     assert d.exists() == (name_pid == "live"), (text, name_pid)
+
+
+@pytest.mark.parametrize("text", ["garbage", '{"pid": true}'])
+@pytest.mark.parametrize("name_pid", ["dead", "live"])
+def test_rv9_damaged_owner_falls_back_to_name_pid_regression(hroot, text, name_pid):
+    _rv9_damaged_owner_falls_back_to_name_pid(hroot, text, name_pid)

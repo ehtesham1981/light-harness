@@ -319,14 +319,7 @@ def _scenario(sc: dict) -> list:
     return problems
 
 
-def test_br5_slot_limit_sweep(tmp_path, monkeypatch):
-    """AC-3 BR-5 [sweep] EX-2 EX-7: full cross product of slot count {1, 2, 3, 4} x requesters {1..6} (each a
-    separate sys.executable child calling run_slot against the scenario's own throwaway slot folder, from
-    its own repo) x fate of a holder {finishes, crashes holding its slot (os._exit, dead pid), replaced by a
-    pre-seeded slot file whose pid is a live unrelated process with a different start} = 72 scenarios; hold
-    times from random.Random(25); SLOT_POLL 0.05 s. Oracle: every count of live runs a requester sees inside
-    its slot is <= the slot count, and every requester runs within the bound (a dead or reused-pid holder
-    never blocks anyone)."""
+def _br5_slot_limit(tmp_path, monkeypatch, groups):
     isolate(monkeypatch, tmp_path / "parent-machine")
     repos = [T.mini_repo(tmp_path / "repos" / f"repo-{i}") for i in range(6)]
     base_env = {k: v for k, v in os.environ.items()
@@ -334,16 +327,20 @@ def test_br5_slot_limit_sweep(tmp_path, monkeypatch):
     base_env.update(PYTHONDONTWRITEBYTECODE="1")
     rng = random.Random(25)
     scenarios = []
-    for slots in (1, 2, 3, 4):
-        for n in range(1, 7):
-            for fate in FATES:
+    for slots, requesters, fates in groups:
+        for n in requesters:
+            for fate in fates:
                 scenarios.append({"slots": slots, "requesters": n, "fate": fate, "repos": repos,
                                   "holds": [round(rng.uniform(0.05, 0.25), 3) for _ in range(n)],
                                   "root": tmp_path / f"s{len(scenarios)}", "base_env": base_env})
-    assert len(scenarios) == 72
+    assert scenarios
     with ThreadPoolExecutor(max_workers=6) as ex:
         results = list(ex.map(_scenario, scenarios))
     bad = [f"slots {sc['slots']}, {sc['requesters']} requesters, {sc['fate']}: " + "; ".join(p)
            for sc, p in zip(scenarios, results) if p]
     print(f"BR-5 sweep: {len(bad)} of {len(scenarios)} scenarios break the invariant")
     assert not bad, f"{len(bad)} of {len(scenarios)} differ; first ones:\n  " + "\n  ".join(bad[:6])
+
+
+def test_br5_slot_limit_regression(tmp_path, monkeypatch):
+    _br5_slot_limit(tmp_path, monkeypatch, [(1, [2], ["crashes holding its slot"]), (2, [3], ["replaced by a reused pid"])])

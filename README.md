@@ -400,14 +400,15 @@ plugins/light-harness/
   scripts/telemetry_hook.py, telemetry.sh   session, subagent, turn and wait events (fail open)
   template/                contract and default stack config for new tasks
 tests/selftest.sh          end-to-end gate test (also run in CI)
-pytest.ini                 the `sweep` marker: slow generated sweeps run only with `-m sweep`
+sweeps/                    generated sweeps in the dedicated pytest suite
+pytest.ini                 pytest discovery and the `sweep` marker
 ```
 
 ## Contributing
 
 1. Change things under `plugins/light-harness/`.
 2. Run `bash tests/selftest.sh` (Linux or WSL; it needs `script` from util-linux). It drives toy tasks through every stage, including deliberate gaming attempts that must be caught. It also checks that the repo, the main checkout and the task branches end up free of any harness residue.
-3. Run `python -m pytest -q tests`. The slow generated sweeps (`@pytest.mark.sweep`) are left out of this run by `pytest.ini`, and their fast cases stay in it. Run the sweeps themselves with `light-harness sweep-run -- python -m pytest -q -m sweep tests` (or without `sweep-run` outside a task) when you change what they cover. [docs/sweeps.md](docs/sweeps.md) lists the fast tests that keep each one covered. A task's own sweeps in `.light-harness/sweeps/` never carry `@pytest.mark.sweep`: this repo's `addopts` would deselect them during the approved sweep pass and prevent passing verification.
+3. Run `python -m pytest -q tests` for routine regression. Keep exploratory sweeps task-local under `.light-harness/sweeps/` without `@pytest.mark.sweep`. Keep a full sweep deliberately retained for repeat use under `sweeps/` with `@pytest.mark.sweep`. Run the dedicated suite with `python -m pytest -q -m sweep sweeps`. See [the inventory](docs/sweeps.md) for the focused cases retained under `tests/`.
 4. Run `claude plugin validate --strict .`
 5. Bump `version` in `plugins/light-harness/.claude-plugin/plugin.json` and `__version__` in `scripts/harness.py`, so users get the update via `/plugin update`.
 
