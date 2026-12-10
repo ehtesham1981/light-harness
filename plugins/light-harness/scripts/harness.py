@@ -547,6 +547,11 @@ def _baseline_at(sha: str, key: str = "passing"):
         data = json.loads(raw)
     except json.JSONDecodeError:
         return None
+    if not isinstance(data, dict):
+        return None
+    if key == "where":
+        where = data.get(key)
+        return {n: f for n, f in where.items() if isinstance(f, str)} if isinstance(where, dict) else None
     if key != "passing" and key not in data:
         return None  # a baseline recorded before this key existed
     return set(data.get(key) or [])
@@ -572,6 +577,11 @@ def baseline_skipped():
     """Tests that were skipped before this task started (e.g. platform-specific skips, #56); the red
     gate lets them skip. None when the baseline doesn't list skips (an older baseline, or none)."""
     return _baseline("skipped")
+
+
+def baseline_sources() -> dict:
+    """The original report's repo-relative paths, when recorded with the baseline."""
+    return _baseline("where") or {}
 
 
 def task_test_files(cfg, base=None) -> list[str]:
@@ -3233,6 +3243,11 @@ def check_plan(text: str, *, cfg: dict | None = None) -> list[str]:
         if cfg is None:
             cfg = load_config()
         cmd_files_problem = test_cmd_files_problem(cfg) or test_file_globs_problem(cfg)
+        if "test_cmd_targeted" in cfg:
+            try:
+                regression_plan(cfg, text)
+            except ValueError as e:
+                p.append(str(e))
     except (OSError, ValueError, TypeError, AttributeError):  # an unreadable config fails elsewhere, as before
         cmd_files_problem = None
     if cmd_files_problem:
@@ -3593,7 +3608,10 @@ def _flat_raw_tree(entries: list, prefix: str = "") -> dict:
 
 def review_tree_record() -> str:
     """JSON {"files": {path: [raw blob id, exec bit]}} of the worktree, for the review-requested record."""
-    return json.dumps({"files": _flat_raw_tree(raw_tree(ROOT))}, sort_keys=True)
+    tree = {"files": _flat_raw_tree(raw_tree(ROOT))}
+    if "test_cmd_targeted" in load_config():
+        tree["revision"] = git("rev-parse", "HEAD").strip()
+    return json.dumps(tree, sort_keys=True)
 
 
 def review_tree_changes() -> tuple[list[str], str]:
@@ -3605,17 +3623,24 @@ def review_tree_changes() -> tuple[list[str], str]:
         row = latest("harness: review-requested")
         if not row:
             return ["<tree could not be read: no record of entering Review>"], "error"
+        targeting = "test_cmd_targeted" in load_config()
         try:
-            old = json.loads(state_file(row[1], REVIEW_TREE) or "null")["files"]
-            if not isinstance(old, dict):
+            reviewed = json.loads(state_file(row[1], REVIEW_TREE) or "null")
+            old = reviewed["files"]
+            if not isinstance(old, dict) or (targeting and not isinstance(reviewed.get("revision"), str)):
                 raise ValueError("not a file map")
         except (ValueError, TypeError, KeyError):
+            if targeting:
+                return ["<reviewed revision record is missing or invalid>"], "error"
             then = git("rev-parse", f"{snap_of(row[1])}^{{tree}}").strip()
             now_tree = worktree_tree()
             names = git("diff-tree", "-r", "--name-only", "--no-renames", then, now_tree).splitlines()
             return sorted({n for n in names if n and not any(p in CACHE_DIRS for p in n.split("/"))}), "git tree"
         new = _flat_raw_tree(raw_tree(ROOT))
-        return sorted(k for k in set(old) | set(new) if old.get(k) != new.get(k)), "raw"
+        changed = sorted(k for k in set(old) | set(new) if old.get(k) != new.get(k))
+        if "revision" in reviewed and reviewed["revision"] != git("rev-parse", "HEAD").strip():
+            changed.append("HEAD revision")
+        return changed, "raw"
     except Exception as e:  # noqa: BLE001 (fail-safe: an error refuses the pass)
         return [f"<tree could not be read: {e}>"], "error"
 
@@ -3683,6 +3708,41 @@ def test_files(cfg) -> list[str]:
     return [f for f in all_files() if matches(f, cfg["test_globs"]) and not matches(f, cfg["always_allowed"])]
 
 
+def reported_test_path(source: str) -> str | None:
+    try:
+        return (ROOT / source.replace("\\", "/")).resolve().relative_to(ROOT).as_posix()
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def targeted_junit_identity(testcase, parents) -> tuple[str, str | None]:
+    """Qualify Node's generic classname with its source file and enclosing describe blocks."""
+    classname = testcase.get("classname", "")
+    source = testcase.get("file")
+    suites = []
+    parent = parents.get(testcase)
+    while parent is not None:
+        if label := parent.get("name"):
+            suites.append(label)
+        parent = parents.get(parent)
+    # Older Node reporters can identify the file via a path-named describe instead of a file attribute.
+    file_suites = {label: reported_test_path(label) for label in suites
+                   if Path(label).suffix.lower() in CODE_EXT and (ROOT / label).is_file()}
+    if not source and file_suites:
+        source = next(iter(file_suites))
+        if classname != "test":
+            classname = source
+    if classname == "test" and source:
+        path = reported_test_path(source)
+        classname = path if path is not None else source.replace("\\", "/")
+        context = [label for label in reversed(suites)
+                   if label not in file_suites or file_suites[label] != path]
+        if context:
+            # Keep the test title after the first double colon for tagged sweep recognition.
+            classname += "." + json.dumps(context).replace(":", r"\u003a")
+    return f"{classname}::{testcase.get('name', '')}", source
+
+
 def run_tests(cfg, files=None):
     """Run the test command and read its JUnit report: (rc, out, {id: outcome}). With `files` (paths
     relative to the task folder, or absolute), the command is `test_cmd_files` with its `{files}` argument
@@ -3699,28 +3759,39 @@ def run_tests(cfg, files=None):
     if cmd and cmd[0] in ("python", "python3", "py"):
         cmd[0] = sys.executable  # same interpreter as the harness (portable across OSes/venvs)
     junit_path = ROOT / cfg["junit_path"] if cfg.get("junit_path") else JUNIT
-    junit_path.parent.mkdir(parents=True, exist_ok=True)
-    junit_path.unlink(missing_ok=True)
     if cfg.get("junit_arg"):
         cmd.append(cfg["junit_arg"].format(path=str(junit_path)))
     timeout = suite_timeout(cfg)
-    try:  # the suite never sees the base-commit copies or session markers, just as in CI; its own TEMP
+    results, where = {}, {}
+    targeting = "test_cmd_targeted" in cfg
+    try:  # Hold the task's run lock through the report read so concurrent checks cannot swap reports.
         with base_hidden(), run_temp() as tmp, _runs_stop_on_interrupt():
+            junit_path.parent.mkdir(parents=True, exist_ok=True)
+            junit_path.unlink(missing_ok=True)
             rc, out = run_process(cmd, run_env(tmp), timeout, on_start=note_suite)
+            if junit_path.exists():
+                root = ET.parse(junit_path).getroot()
+                if targeting and root.tag not in ("testsuite", "testsuites"):
+                    raise ET.ParseError("expected a JUnit testsuite or testsuites element")
+                parents = {child: suite for suite in root.iter("testsuite") for child in suite} if targeting else {}
+                for tc in root.iter("testcase"):
+                    if targeting:
+                        name, source = targeted_junit_identity(tc, parents)
+                        if name in results or not tc.get("name"):
+                            raise ET.ParseError(f"missing or duplicate JUnit test identity: {name}")
+                    else:
+                        name = f"{tc.get('classname', '')}::{tc.get('name', '')}"
+                        source = tc.get("file")
+                    if source:
+                        where[name] = source
+                    outcome = "passed"
+                    for child, label in (("failure", "failed"), ("error", "error"), ("skipped", "skipped")):
+                        if tc.find(child) is not None:
+                            outcome = label
+                            break
+                    results[name] = outcome
     except subprocess.TimeoutExpired:
         raise SuiteTimeout(timeout) from None  # lock and slot released, base copies back, folder removed
-    results, where = {}, {}
-    if junit_path.exists():
-        for tc in ET.parse(junit_path).getroot().iter("testcase"):
-            name = f"{tc.get('classname', '')}::{tc.get('name', '')}"
-            if tc.get("file"):
-                where[name] = tc.get("file")
-            outcome = "passed"
-            for child, label in (("failure", "failed"), ("error", "error"), ("skipped", "skipped")):
-                if tc.find(child) is not None:
-                    outcome = label
-                    break
-            results[name] = outcome
     LAST_RESULTS.clear()
     LAST_RESULTS.update(results)
     LAST_FILES.clear()
@@ -3760,8 +3831,8 @@ def record_suite_run(gate: str, *, duration_s, result: str | None, cache: str | 
                      key: str | None = None, scope: str = "full", env_failures: int = 0,
                      slots=None, running=None, load_avg=None, wait_s=None) -> None:
     """Append one suite-run record (`suite` event, for `metrics`). Best effort: never raises, prints
-    nothing, so recording can't change a gate's outcome. `scope` is "full", or "targeted" for a red gate
-    scoped to the task's test files (#31), or "sweep" for a task's own sweep pass (#37); `env_failures` is fixed for now and exists for environment-failure
+    nothing, so recording can't change a gate's outcome. `scope` is "full", "targeted" for a check
+    with selected test files, or "sweep" for a task's own sweep pass. `env_failures` is fixed for now and exists for environment-failure
     detection (#12). `slots`, `running`, `load_avg` and
     `wait_s` describe the machine's load when the run took its slot (None, and so left out, when no slot
     was taken)."""
@@ -4046,12 +4117,16 @@ def reuse_parts(cfg: dict, saved: list[dict], rg_state: str, appr_state: str) ->
         "python": sys.executable,
         "env": _reuse_env(),
     }
+    if "test_cmd_targeted" in cfg:
+        values["revision"] = git("rev-parse", "HEAD").strip()
     return {k: _reuse_part_hash(v) for k, v in values.items()}
 
 
-def reuse_key(cfg: dict, saved: list[dict], rg_state: str, appr_state: str) -> str:
+def reuse_key(cfg: dict, saved: list[dict], rg_state: str, appr_state: str, files=None) -> str:
     """One hash over reuse_parts(); the parts are remembered so store_reuse() can save them with a pass."""
     parts = reuse_parts(cfg, saved, rg_state, appr_state)
+    if files is not None:
+        parts["selection"] = _reuse_part_hash(files)
     key = hashlib.sha256(json.dumps(parts, sort_keys=True).encode(UTF8)).hexdigest()
     LAST_REUSE_PARTS[key] = parts
     return key
@@ -4062,11 +4137,16 @@ def reuse_file() -> Path:
     return state_dir(create=True) / f"verify-cache-{task_slug() or 'task'}.json"
 
 
-def stored_reuse():
+def scoped_evidence_name(name: str, files) -> str:
+    return name if files is None else name.removesuffix(".json") + ".scoped-" + _reuse_part_hash(files) + ".json"
+
+
+def stored_reuse(files=None):
     """The stored entry if the cache file parses and has a valid shape, else None. It decides nothing:
     load_reuse() decides, and reuse_report() uses this to say what changed."""
     try:
-        c = json.loads(reuse_file().read_text(encoding=UTF8))
+        f = reuse_file()
+        c = json.loads(f.with_name(scoped_evidence_name(f.name, files)).read_text(encoding=UTF8))
     except (OSError, ValueError):
         return None
     if not isinstance(c, dict) or not isinstance(c.get("key"), str):
@@ -4074,6 +4154,9 @@ def stored_reuse():
     when, results = c.get("when"), c.get("results")
     if isinstance(when, bool) or not isinstance(when, (int, float)) or not isinstance(results, dict) \
             or not all(isinstance(k, str) and isinstance(v, str) for k, v in results.items()):
+        return None
+    where = c.get("where", {})
+    if not isinstance(where, dict) or not all(isinstance(path, str) for path in where.values()):
         return None
     return c
 
@@ -4090,8 +4173,28 @@ def load_reuse(key: str, *, entry=_READ_REUSE_ENTRY):
     return entry
 
 
-def drop_reuse():
-    reuse_file().unlink(missing_ok=True)
+def drop_reuse(files=None):
+    f = reuse_file()
+    f.with_name(scoped_evidence_name(f.name, files)).unlink(missing_ok=True)
+
+
+def drop_conflicting_reuse(key: str, failed_tests: set, failed_files: set, shared_failure: bool) -> None:
+    """Invalidate previously passing scopes contradicted by a check of the same inputs."""
+    if not (failed_tests or failed_files or shared_failure):
+        return
+    full = reuse_file()
+    inputs = {k: v for k, v in LAST_REUSE_PARTS[key].items() if k != "selection"}
+    for path in [full, *full.parent.glob(full.stem + ".scoped-*.json")]:
+        try:
+            entry = json.loads(path.read_text(encoding=UTF8))
+            parts = {k: v for k, v in entry["parts"].items() if k != "selection"}
+            if parts != inputs:
+                continue
+            files = entry.get("files")
+            if shared_failure or files is None or failed_files.intersection(files) or failed_tests.intersection(entry["results"]):
+                path.unlink(missing_ok=True)
+        except (OSError, ValueError, KeyError, AttributeError, TypeError):
+            continue  # an unreadable entry is ineligible for reuse
 
 
 _ENV_DIAGNOSTICS = "env_fingerprints"
@@ -4205,15 +4308,18 @@ def _stored_env_fingerprints(state: Path, env_hash: str | None) -> dict | None:
     return {"hashes": hashes, "tag": _env_hmac(secret, b"snapshot-v1", [env_hash, hashes])}
 
 
-def store_reuse(key: str, out: str, results: dict, sweep_results: dict | None = None):
+def store_reuse(key: str, out: str, results: dict, sweep_results: dict | None = None, *, files=None, where=None):
     """Store a passing run: the regression suite's `results`, and, for a task with sweeps, the sweep pass's
     per-test results in their own field (`sweep_results`), so a reused pass is checked like a real one."""
     f = reuse_file()
+    f = f.with_name(scoped_evidence_name(f.name, files))
     tmp = f.with_name(f".{f.name}.{os.getpid()}")
     entry = {"key": key, "parts": LAST_REUSE_PARTS.get(key, {}), "result": "pass", "when": time.time(),
              "label": now(), "out": tail(out, 40), "results": results}
     if sweep_results is not None:
         entry["sweep_results"] = sweep_results
+    if where is not None:
+        entry.update(files=files, where=where)
     env = _stored_env_fingerprints(f.parent, entry["parts"].get("env"))
     if env is not None:
         entry[_ENV_DIAGNOSTICS] = env
@@ -4265,15 +4371,24 @@ def reuse_miss_details(key: str, entry: dict | None) -> tuple[list[str], list[st
 def reuse_report(cfg: dict) -> str:
     """What `status` says about a stored pass: whether the next verify would reuse it, and if not, which
     parts of the key changed since it was stored."""
-    entry = stored_reuse()
     rg_ok, _, rg_state = redgate_state()
-    if entry is None or not rg_ok:
+    if not rg_ok:
+        return "no cached pass"
+    files = None
+    if "test_cmd_targeted" in cfg:
+        _, approved = regression_plan(cfg, contract())
+        red = json.loads(state_file(rg_state, "redgate.json") or "{}")
+        files = regression_files(cfg, [*red.get("story_files", []), *approved])
+    entry = stored_reuse(files)
+    if entry is None:
         return "no cached pass"
     appr = latest("harness: plan-approved")
-    key = reuse_key(cfg, probes(), rg_state, appr[1] if appr else "")
+    key = reuse_key(cfg, probes(), rg_state, appr[1] if appr else "", files)
     hit = load_reuse(key, entry=entry)
-    if hit:
+    if hit and (files is None or reuse_anchored(hit)):
         return f"cached, key {key[:SHORT_KEY]} (passed {hit.get('label', '?')})"
+    if hit:
+        return "no anchored targeted pass"
     changed, names = reuse_miss_details(key, entry)
     details = f"stale (changed: {', '.join(changed) or 'unknown'}), stored key {entry['key'][:SHORT_KEY]}"
     return details + (f"; environment variables: {', '.join(names)}" if names else "")
@@ -4290,7 +4405,7 @@ def verify_reuse_decision(key: str, fresh: bool, *, entry=_READ_REUSE_ENTRY) -> 
 
 
 VERIFY_ANCHOR = "verify-pass.json"   # file in the audit-trail commit tree that anchors a stored pass
-LAST_VERIFY: dict = {}               # filled by verify(): {"cache", "key", "label"} of its reuse decision
+LAST_VERIFY: dict = {}               # filled by verify() with the scope, key and reuse decision
 LAST_REUSE_FAILURE: str | None = None  # reason the most recent anchored_hit() could not reuse a pass
 
 
@@ -4300,35 +4415,43 @@ def reuse_digest(entry: dict) -> str:
     body = {"key": entry.get("key"), "result": entry.get("result"), "results": entry.get("results")}
     if entry.get("sweep_results") is not None:  # a task with sweeps: their results are anchored too
         body["sweep_results"] = entry["sweep_results"]
+    if "files" in entry:
+        body.update(files=entry["files"], where=entry.get("where"))
     return hashlib.sha256(json.dumps(body, sort_keys=True).encode(UTF8)).hexdigest()
 
 
-def trail_anchor() -> dict | None:
+def trail_anchor(files=None) -> dict | None:
     """The verify-pass anchor in the newest commit of this task's audit trail, or None."""
     slug = task_slug()
     head = ref_sha(REF_TASKS + slug) if slug else None
     if not head:
         return None
     try:
-        a = json.loads(state_file(head, VERIFY_ANCHOR) or "null")
+        a = json.loads(state_file(head, scoped_evidence_name(VERIFY_ANCHOR, files)) or "null")
     except ValueError:
         return None
     return a if isinstance(a, dict) else None
 
 
-def anchor_reuse(key: str, results: dict, sweep_results: dict | None = None) -> None:
+def anchor_reuse(key: str, results: dict, sweep_results: dict | None = None, *, files=None, where=None) -> None:
     """Record the pass just stored under `key` in the task's audit trail (refs the guard keeps agents from
     writing), so `verdict pass` can tell it from a cache file written by other means. Nothing is written when
     the newest trail commit already anchors the same pass. A failure here only costs the reuse: the next
     `verdict pass` runs fresh, so it never changes verify's outcome (errors and exits are swallowed)."""
     try:
-        digest = reuse_digest({"key": key, "result": "pass", "results": results, "sweep_results": sweep_results})
-        old = trail_anchor()
+        entry = {"key": key, "result": "pass", "results": results, "sweep_results": sweep_results}
+        if where is not None:
+            entry.update(files=files, where=where)
+        digest = reuse_digest(entry)
+        old = trail_anchor() if files is None else trail_anchor(files)
         if not task_slug() or (old and old.get("digest") == digest):
             return
-        label = (stored_reuse() or {}).get("label", "?")
-        body = json.dumps({"digest": digest, "key": key, "label": label}, indent=2) + "\n"
-        record(f"harness: verify-pass (key {key[:SHORT_KEY]})", {VERIFY_ANCHOR: body})
+        label = (stored_reuse(files) or {}).get("label", "?")
+        proof = {"digest": digest, "key": key, "label": label}
+        if files is not None:
+            proof["files"] = files
+        body = json.dumps(proof, indent=2) + "\n"
+        record(f"harness: verify-pass (key {key[:SHORT_KEY]})", {scoped_evidence_name(VERIFY_ANCHOR, files): body})
     except (Exception, SystemExit):
         return
 
@@ -4337,7 +4460,8 @@ def reuse_anchored(entry: dict) -> bool:
     """True iff the newest audit-trail commit anchors exactly this stored pass (its digest). Any error or a
     missing anchor is False, so `verdict pass` runs fresh."""
     try:
-        a = trail_anchor()
+        files = entry.get("files")
+        a = trail_anchor() if files is None else trail_anchor(files)
         return bool(a) and a.get("digest") == reuse_digest(entry)
     except (Exception, SystemExit):
         return False
@@ -4407,12 +4531,17 @@ def anchored_hit():
 def verdict_source(decision: dict) -> str:
     """The §11.4 text for how the PASS verdict's suite run was obtained: the reused verify's label and key,
     or a fresh run."""
+    source = "fresh run"
     if decision.get("cache") == "hit":
-        return f"reused verify {decision.get('label')} (key {str(decision.get('key'))[:SHORT_KEY]})"
-    return "fresh run"
+        source = f"reused verify {decision.get('label')} (key {str(decision.get('key'))[:SHORT_KEY]})"
+    if decision.get("scope"):
+        selection = ", ".join(decision["files"]) if decision["files"] is not None else "full suite"
+        source += f"; regression {decision['scope']} ({selection}); evidence key {decision['key'][:SHORT_KEY]}"
+    return source
 
 
-def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False) -> bool:
+def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False, *,
+           full: bool = False, additional=(), final: bool = False) -> bool:
     LAST_VERIFY.clear()
     cfg = load_config()
     text = contract()
@@ -4422,6 +4551,25 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
     (info if ok else fails).append(f"Plan approval: {msg}")
     rg_ok, rg_msg, rg_state = redgate_state()
     (info if rg_ok else fails).append(f"Red gate: {rg_msg}")
+    targeting = "test_cmd_targeted" in cfg
+    files = None
+    rg_meta = {}
+    mode = "full"
+    if ok and rg_ok and targeting:
+        try:
+            mode, approved_files = regression_plan(cfg, text)
+            rg_meta = json.loads(state_file(rg_state, "redgate.json") or "{}")
+            if not (full or (fresh and not final) or (final and mode == "full")):
+                files = regression_files(cfg, [*rg_meta.get("story_files", []), *approved_files, *additional])
+                if not files:
+                    raise ValueError("targeted verification has no runnable test files")
+                if not rg_meta.get("story_tests") or rg_meta.get("story_unattributed"):
+                    raise ValueError("red gate did not identify the source files of all locked story tests")
+        except ValueError as e:
+            fails.append(f"Regression scope: {e}")
+            rg_ok = False
+    if additional and (not targeting or full or fresh):
+        die("--test-file requires targeted verification")
     schedule = _staged_sweeps(text)
     stage = "Review" if get_status(text) == "Review" else "Build"
 
@@ -4475,7 +4623,8 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
                 else:
                     warns.append(f"Test file added after red gate (not part of the gate): {f}")
         # 1b. the task's sweeps (never committed) byte-identical to the red-gate snapshot
-        rg_meta = json.loads(state_file(rg_state, "redgate.json") or "{}")
+        if not rg_meta:
+            rg_meta = json.loads(state_file(rg_state, "redgate.json") or "{}")
         rg_sweeps = rg_meta.get("sweeps") or {}
         now_sweeps = sweep_snapshot()
         for f in sorted(set(rg_sweeps) | set(now_sweeps)):
@@ -4499,8 +4648,9 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
         # 2. green: full suite passes and every red-gate test now passes. A fully passing run of the
         #    suite and the probes on exactly this code is reused for a while (see reuse_key).
         saved = probes()
-        key = reuse_key(cfg, saved, rg_state, appr[1] if appr else "")
-        reuse_snapshot = None if fresh else stored_reuse()
+        approval = appr[1] if appr else ""
+        key = reuse_key(cfg, saved, rg_state, approval, files)
+        reuse_snapshot = None if fresh else stored_reuse(files)
         cache, hit = verify_reuse_decision(key, fresh, entry=reuse_snapshot)
         reuse_reason = "fresh bypass" if cache == "bypass" else None
         if cache == "miss":
@@ -4513,7 +4663,11 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
                 reuse_reason = "no prior passing run"
         # Completing Review evidence writes a new anchor. Only extend suite and probe evidence that
         # already had a trusted anchor, or run those checks again before anchoring the combined pass.
-        if hit and (require_anchor or (schedule and stage == "Review")) and not reuse_anchored(hit):
+        if hit and targeting and (hit.get("files") != files or not isinstance(hit.get("where"), dict)
+                                  or (files is not None and targeted_report_problems(files, hit["results"], hit["where"]))):
+            cache, hit = "miss", None
+            reuse_reason = "missing file evidence"
+        if hit and (files is not None or require_anchor or (schedule and stage == "Review")) and not reuse_anchored(hit):
             cache, hit = "miss", None
             reuse_reason = "anchor rejected"
         if hit and not reuse_checks_sweeps(hit, rg_state, stage="Build"):
@@ -4523,6 +4677,7 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
             # The cache stores JUnit identities, not its optional `file` attributes. Reuse only when each
             # planned in-suite result's classname still identifies its source; otherwise run the suite again.
             LAST_FILES.clear()
+            LAST_FILES.update(hit.get("where") or {})
             task_sources = {f: (ROOT / f).read_text(encoding=UTF8, errors="ignore")
                             for f in task_test_files(cfg) if (ROOT / f).is_file()}
             if _in_suite_result_problems(text, task_sources, hit.get("results") or {}):
@@ -4532,8 +4687,15 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
             print(f"Verification reuse: {reuse_reason}", flush=True)
         LAST_VERIFY.update(cache=cache, key=key, label=hit.get("label", "?") if hit else None,
                            reason=reuse_reason)
+        if targeting:
+            LAST_VERIFY.update(scope="full" if files is None else (mode if final else "targeted"), files=files)
+            info.append("Regression scope: " + ("full suite" if files is None else ", ".join(files)))
         gate = "review" if stage == "Review" else "verify"
+        run_scope = "full" if files is None else "targeted"
         reused, sweep_rc, leaked, sresults = "", 0, [], {}
+        product_failure = False
+        failed_tests = set()
+        where = {}
         ran_sweep = False
         if hit:
             with base_lock():
@@ -4542,15 +4704,22 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
             sresults = dict(hit.get("sweep_results") or {})
             LAST_RESULTS.clear()
             LAST_RESULTS.update(results)
-            LAST_FILES.clear()  # reuse entries carry test identities, not junit file provenance
+            where = hit.get("where") or {}
+            LAST_FILES.clear()
+            LAST_FILES.update(where)
             probe_runs = [(p, 0, "") for p in saved]
             reused = f"; cached, key {key[:SHORT_KEY]}, passed {hit.get('label', '?')}; `verify --fresh` re-runs"
-            record_suite_run(gate, duration_s=0, result="pass", cache="hit", key=key)
+            record_suite_run(gate, duration_s=0, result="pass", cache="hit", key=key, scope=run_scope)
         else:
             LEFTOVERS.clear()
             try:
-                with suite_timer(gate, cache, key) as run:
-                    rc, out, results = run_tests(cfg)
+                with suite_timer(gate, cache, key, scope=run_scope) as run:
+                    if files is None:
+                        rc, out, results = run_tests(cfg)
+                    else:
+                        rc, out, results = run_tests(dict(cfg, test_cmd_files=cfg["test_cmd_targeted"]), files)
+                    if targeting:
+                        where = regression_report_files(cfg, results, LAST_FILES)
                     leaked = suite_ran_sweeps(results)
                     probe_runs = run_probes(saved)
                     run["rc"] = rc
@@ -4558,10 +4727,16 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
                     src, sout, sresults = run_sweeps(cfg, gate, sweeps, cache, key)
                     sweep_rc = src
                     if src:
+                        product_failure |= src in cfg["red_exit_codes"]
                         fails.append(f"Green gate: sweeps failed (exit {src})\n```\n{tail(sout)}\n```")
             except SuiteTimeout:
-                drop_reuse()  # a timed-out run is a failing real run
+                drop_reuse(files)  # a timed-out run is a failing real run
                 raise
+            except (ET.ParseError, OSError) as e:
+                if not targeting:
+                    raise
+                drop_reuse(files)
+                rc, out, results, probe_runs = 2, f"runner or JUnit report unavailable: {e}", {}, []
             for label, n in LEFTOVERS:
                 warns.append(f"Suite cleanup: {label} left {n} entries in its temp folder (more than "
                              f"{LEFTOVER_LIMIT}); the suite's own clean-up looks broken")
@@ -4574,15 +4749,23 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
                     info.append(f"Task sweep: {br} passed (reused verification evidence)")
                     continue
                 ran_sweep = True
+                sweep_cache = "miss" if hit and targeting else cache
                 try:
-                    src, sout, outcomes = run_sweeps(cfg, gate, list(sources), cache, key, budget=budget)
+                    src, sout, outcomes = run_sweeps(cfg, gate, list(sources), sweep_cache, key, budget=budget)
                 except SuiteTimeout:
                     sweep_rc = 124
                     fails.append(f"Task sweep: {br} timed out after {budget} s in {stage}")
                     continue
+                except (ET.ParseError, OSError) as e:
+                    if not targeting:
+                        raise
+                    sweep_rc = 2
+                    fails.append(f"Task sweep: {br} has no usable report in {stage}: {e}")
+                    continue
                 problems = _sweep_result_problems(br, sources, outcomes)
                 if src or problems or any(o != "passed" for o in outcomes.values()) or sresults.keys() & outcomes.keys():
                     sweep_rc = src or 1
+                    product_failure |= src == 0 or src in cfg["red_exit_codes"]
                     details = "\n".join(problems) or tail(sout) or "duplicate or non-passing test results"
                     fails.append(f"Task sweep: {br} failed in {stage} (exit {src})\n```\n{details}\n```")
                 else:
@@ -4596,23 +4779,72 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
             fails.append(f"Green gate: test suite failed (exit {rc})\n```\n{tail(out)}\n```")
         else:
             info.append(f"Green gate: test suite passed ({len(results) or '?'} tests{reused})")
+        if targeting:
+            failed_tests.update(n for n, o in results.items() if o in ("failed", "error"))
+            product_failure |= bool(failed_tests)
+            if not results:
+                green = False
+                fails.append("Green gate: the runner produced no per-test JUnit results")
+            if files is not None:
+                for problem in targeted_report_problems(files, results, where):
+                    green = False
+                    fails.append(f"Green gate: {problem}")
+            if failed_tests and rc == 0:
+                green = False
+                fails.append("Green gate: the report contains failing test results")
         if results:
             # Every red-gate test and every test that passed before the task (the baseline) must run and
             # pass, so deleting, skipping or breaking an existing test fails whichever way the red gate ran.
             # An existing test that already skipped before the task (a platform skip, #56) may keep skipping.
             rg_ids = set(rg_meta.get("tests", []))
+            baseline = baseline_tests() or set()
+            baseline_paths = {}
             skips_ok = set(rg_meta.get("existing_skipped", []))
-            for name in sorted(rg_ids | (baseline_tests() or set())):
-                what = "red-gate test" if name in rg_ids else "existing test (passed before this task)"
+            if files is not None:
+                rg_ids = set(rg_meta["story_tests"])
+                saved_paths = baseline_sources()
+                inferred = regression_report_files(cfg, dict.fromkeys(baseline - saved_paths.keys()), {})
+                baseline_paths = {**where, **inferred, **saved_paths}
+                unknown = sorted(baseline - baseline_paths.keys())
+                if unknown:
+                    green = False
+                    fails.append(f"Green gate: cannot attribute {len(unknown)} existing baseline test(s) to files: "
+                                 + ", ".join(unknown[:5]))
+                baseline = {n for n in baseline if baseline_paths.get(n) in files}
+            if targeting:
+                skips_ok.update((baseline_skipped() or set()) - set(rg_meta.get("red_reported", [])))
+            for name in sorted(rg_ids | baseline | (set(results) if targeting else set())):
+                what = "test"
+                if name in rg_ids:
+                    what = "red-gate test"
+                elif name in baseline:
+                    what = "existing test (passed before this task)"
                 outcome = results.get(name)
                 if outcome is None:
                     green = False
+                    product_failure |= rc == 0
+                    if rc == 0:
+                        failed_tests.add(name)
                     fails.append(f"Green gate: {what} no longer runs: {name}")
                 elif outcome == "skipped" and name in skips_ok:
                     continue
                 elif outcome != "passed":
                     green = False
+                    product_failure |= outcome == "skipped"
+                    failed_tests.add(name)
                     fails.append(f"Green gate: {what} is {outcome}: {name}")
+                elif name in baseline_paths and name in baseline and where.get(name) != baseline_paths[name]:
+                    green = False
+                    product_failure |= rc == 0
+                    failed_tests.add(name)
+                    fails.append(f"Green gate: existing test {name} no longer reports from {baseline_paths[name]}")
+            if targeting:
+                for name, path in rg_meta.get("story_tests", {}).items():
+                    if name in results and where.get(name) != path:
+                        green = False
+                        product_failure |= rc == 0
+                        failed_tests.add(name)
+                        fails.append(f"Green gate: locked test {name} no longer reports from {path}")
         if _SWEEP_POLICY in block("test-strategy", text):
             task_sources = {f: (ROOT / f).read_text(encoding=UTF8, errors="ignore")
                             for f in task_test_files(cfg) if (ROOT / f).is_file()}
@@ -4627,6 +4859,7 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
             outcome = sresults.get(name)
             if outcome != "passed":
                 green = sweeps_ok = False
+                product_failure |= not sweep_rc
                 fails.append(f"Green gate: red-gate test no longer runs: {name}" if outcome is None
                              else f"Green gate: red-gate test is {outcome}: {name}")
         if sweeps and not schedule and sweeps_ok:
@@ -4636,6 +4869,7 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
         failing = []
         for p, prc, pout in probe_runs:
             if prc:
+                product_failure |= prc == 1
                 failing.append(p["id"])
                 why = "its defect class is still there" if prc == 1 else "the probe itself broke (see its output)"
                 fails.append(f"Saved probe: {p['id']} (for {p['issue']}) fails with exit {prc}: {why}"
@@ -4648,6 +4882,16 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
                 fails.append(f"Saved probe: {p.get('id', '?')} was promoted, but {why}. Restore it, or promote "
                              "the probe to another test (`light-harness probe promote`)")
         TEL.update(probes=len(saved), probes_failing=len(failing))
+        LAST_VERIFY["product_failure"] = product_failure
+        same_inputs = None
+        if targeting:
+            same_inputs = (approval_state(check_config=True)[0] and redgate_state()[2] == rg_state
+                           and reuse_key(cfg, probes(), rg_state, approval, files) == key)
+        if targeting and (not hit or ran_sweep):
+            failed_files = {where[n] for n in failed_tests if n in where}
+            drop_conflicting_reuse(key, failed_tests, failed_files, bool(failing or sweep_rc))
+        if targeting and not same_inputs:
+            fails.append("Verification inputs changed during the check; run it again")
         if not hit or ran_sweep:
             # Store only a fully passing run, and only if the key is the same after the run as before it
             # (this catches code left changed by the run; a swap that is undone before the run ends can
@@ -4656,11 +4900,14 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
             # other means can't pass the final gate. Any other real run drops the stored one, so a failing
             # `verify --fresh` is never followed by a reused pass.
             sweep_results = sresults if sresults or (sweeps and not schedule) else None
-            if green and not failing and reuse_key(cfg, probes(), rg_state, appr[1] if appr else "") == key:
-                store_reuse(key, out, results, sweep_results)
-                anchor_reuse(key, results, sweep_results)
+            if same_inputs is None:
+                same_inputs = reuse_key(cfg, probes(), rg_state, approval) == key
+            if green and not failing and same_inputs and (not targeting or not fails):
+                evidence = {"files": files, "where": where} if targeting else {}
+                store_reuse(key, out, results, sweep_results, **evidence)
+                anchor_reuse(key, results, sweep_results, **evidence)
             else:
-                drop_reuse()
+                drop_reuse(files)
 
         # 3. anti-gaming scan of everything changed since the plan was approved
         #    (covers stubs written before the red gate as well as the implementation)
@@ -4776,11 +5023,21 @@ def verify(write: bool = True, fresh: bool = False, require_anchor: bool = False
     return passed
 
 
-def baseline_json(source: str):
-    passing = sorted(n for n, o in LAST_RESULTS.items() if o == "passed")
-    skipped = sorted(n for n, o in LAST_RESULTS.items() if o == "skipped")
-    return json.dumps({"source": source, "when": now(), "passing": passing, "skipped": skipped},
-                      indent=2) + "\n", passing
+def baseline_json(source: str, *, scoped: bool = False):
+    passing = {n for n, o in LAST_RESULTS.items() if o == "passed"}
+    skipped = {n for n, o in LAST_RESULTS.items() if o == "skipped"}
+    cfg = load_config()
+    where = regression_report_files(cfg, LAST_RESULTS, LAST_FILES) if LAST_FILES or "test_cmd_targeted" in cfg else {}
+    if scoped:
+        # Keep the next task's inherited regression obligations. The verdict's own
+        # evidence separately identifies exactly which tests ran on this revision.
+        passing.update((baseline_tests() or set()) - LAST_RESULTS.keys())
+        skipped.update((baseline_skipped() or set()) - LAST_RESULTS.keys())
+        where = {**baseline_sources(), **where}
+    data = {"source": source, "when": now(), "passing": sorted(passing), "skipped": sorted(skipped)}
+    if where:
+        data["where"] = {n: where[n] for n in sorted((passing | skipped) & where.keys())}
+    return json.dumps(data, indent=2) + "\n", data["passing"]
 
 
 def ensure_baseline():
@@ -5406,7 +5663,6 @@ def cmd_set_status(args):
     if probs:
         TEL["reason"] = probs[0][:200]
         die("gate not satisfied:\n  - " + "\n  - ".join(probs))
-    write_status(target, args.note or "")
     if target == "Review":
         # the issues table as the implementer hands it back (issues set to Fixed), so a reviewer's
         # reopening of a Fixed issue is visible to `metrics` (same class reopened)
@@ -5415,7 +5671,11 @@ def cmd_set_status(args):
         try:
             tree_rec = review_tree_record()
         except Exception:  # noqa: BLE001
+            if "test_cmd_targeted" in load_config():
+                die("cannot enter Review: could not record the candidate revision")
             tree_rec = None
+    write_status(target, args.note or "")
+    if target == "Review":
         record("harness: review-requested", {REVIEW_TREE: tree_rec})
     print(f"✓ Status: {cur} → {target}")
 
@@ -5888,6 +6148,88 @@ def test_file_globs_problem(cfg) -> str | None:
 TEST_NAME_GLOBS = ["test_*", "*_test.*", "*.test.*", "*.spec.*", "*_spec.*", "*Test.*", "*Tests.*"]
 
 
+def runnable_test_file(cfg: dict, path: str) -> bool:
+    globs = cfg.get("test_file_globs")
+    return Path(path).suffix.lower() in CODE_EXT and (not globs or matches(path, globs))
+
+
+def regression_files(cfg: dict, paths) -> list[str]:
+    """Validate and normalize the literal file arguments of a targeted run."""
+    selected = set()
+    tracked_tests = set(test_files(cfg))
+    for raw in paths:
+        path = Path(raw.replace("\\", "/"))
+        if path.anchor or ".." in path.parts or ":" in raw or any(ord(c) < 32 for c in raw):
+            raise ValueError(f"regression file must be a literal repo-relative path: {raw!r}")
+        rel = path.as_posix()
+        if rel.startswith("-") or rel not in tracked_tests or not runnable_test_file(cfg, rel):
+            raise ValueError(f"regression file is not a runnable test file: {raw!r} (check test_file_globs)")
+        target = ROOT / path
+        if not target.is_file() or target.resolve() != ROOT / path:
+            raise ValueError(f"regression file must be a regular file inside the worktree: {raw!r}")
+        selected.add(rel)
+    return sorted(selected)
+
+
+def regression_plan(cfg: dict, text: str) -> tuple[str, list[str]]:
+    """Read the plan's one top-level Regression entry from §8.4."""
+    cmd = cfg.get("test_cmd_targeted")
+    if (not isinstance(cmd, list) or not cmd or not all(isinstance(a, str) for a in cmd)
+            or not cmd[0] or "{files}" in cmd[0] or cmd.count("{files}") != 1
+            or any("{files}" in a and a != "{files}" for a in cmd)):
+        raise ValueError('test_cmd_targeted must contain exactly one standalone "{files}" argument')
+    if problem := test_file_globs_problem(cfg):
+        raise ValueError(problem)
+    strategy = block("test-strategy", text)
+    headers = list(re.finditer(r"^- Regression:[ \t]*(.*)$", strategy, re.M))
+    if len(headers) != 1 or headers[0][1].strip() not in ("scoped", "full"):
+        raise ValueError("§8.4 needs exactly one `- Regression: scoped` or `- Regression: full` entry")
+    header = headers[0]
+    mode = header[1].strip()
+    paths = []
+    for line in strategy[header.end():].splitlines():
+        if not line.strip():
+            continue
+        if not line[0].isspace():
+            break
+        item = re.fullmatch(r"[ \t]+- `([^`]+)`[ \t]*", line)
+        if not item or mode == "full":
+            raise ValueError("§8.4 scoped regression files must be indented bullets with backticked paths")
+        paths.append(item[1])
+    return mode, regression_files(cfg, paths)
+
+
+def regression_report_files(cfg: dict, results: dict, where: dict) -> dict:
+    """Resolve a JUnit file attribute or an unambiguous pytest classname to a test file."""
+    files = [f for f in test_files(cfg) if runnable_test_file(cfg, f)]
+    modules = {f: f.rsplit(".", 1)[0].replace("/", ".") for f in files}
+    assigned = {}
+    for name in results:
+        classname = name.partition("::")[0]
+        source = where.get(name)
+        if not source and ("/" in classname or "\\" in classname) and Path(classname).suffix.lower() in CODE_EXT:
+            source = classname
+        if source:
+            path = reported_test_path(source)
+            if path in modules:
+                assigned[name] = path
+            continue
+        matches_module = [f for f, module in modules.items()
+                          if classname == module or classname.startswith(module + ".")]
+        if not matches_module:
+            matches_module = [f for f, module in modules.items()
+                              if classname.split(".", 1)[0] == module.rsplit(".", 1)[-1]]
+        if len(matches_module) == 1:
+            assigned[name] = matches_module[0]
+    return assigned
+
+
+def targeted_report_problems(files: list[str], results: dict, where: dict) -> list[str]:
+    missing = sorted(set(files) - {where.get(name) for name in results})
+    return ([f"selected file reported no tests: {f}" for f in missing]
+            + [f"test result has no selected source file: {n}" for n in sorted(results) if where.get(n) not in files])
+
+
 def scoped_cmd(cfg) -> bool:
     """True when the config has `test_cmd_files` (#31): the red gate then runs only the task's test files.
     It must be a list of strings with a `{files}` argument, or the red gate refuses to run."""
@@ -5908,8 +6250,7 @@ def scoped_run_files(cfg, mine: list[str]) -> tuple[list[str], str | None]:
         return [], "test_cmd_files is set, but a changed path came back quoted by git: running the full suite"
     # test_file_globs (optional, #56): the runner's own test-file pattern, so a helper module under test_globs
     # isn't run on its own (it would leave a file-level id the full test_cmd never reports).
-    tfg = cfg.get("test_file_globs")
-    files = [f for f in mine if Path(f).suffix.lower() in CODE_EXT and (not tfg or matches(f, tfg))]
+    files = [f for f in mine if runnable_test_file(cfg, f)]
     if not files:
         return [], "test_cmd_files is set, but this task changed no test code files: running the full suite"
     return files, None
@@ -5986,7 +6327,7 @@ def cmd_redgate(args):
             + ". Write the sweep from the §8.4 entry and tag it with `BR-n [sweep]` in its docstring or title.")
     preserve = [b for b, s in specs.items() if s["kind"] == "Preservation" and sweep_entries(text, b)]
     # With test_cmd_files, only this task's test files run (#31): its code files, not data files such as
-    # fixtures under tests/. verify still runs the whole suite. Without a recorded baseline the red gate
+    # fixtures under tests/. Without a recorded baseline the red gate
     # can't tell existing tests from new ones in a changed file, so it runs the whole suite as before.
     run_files, why = scoped_run_files(cfg, mine)
     if why:
@@ -6065,6 +6406,16 @@ def cmd_redgate(args):
             "base": snap_of(base[1]) if base else None, "plan_hash": plan_hash(text), "when": now()}
     if scoped:
         meta.update(mode="scoped", files=run_files)
+    if "test_cmd_targeted" in cfg:
+        reported = regression_report_files(cfg, results, LAST_FILES)
+        story_files = [f for f in mine if runnable_test_file(cfg, f)
+                       and (cfg.get("test_file_globs") or f in reported.values()
+                            or matches(Path(f).name, TEST_NAME_GLOBS))]
+        unattributed = [n for n in results if n not in reported or (scoped and reported[n] not in run_files)]
+        meta.update(story_files=sorted(story_files),
+                    story_tests={n: f for n, f in reported.items() if f in story_files},
+                    story_unattributed=sorted(unattributed),
+                    red_reported=sorted(results))
     if snap:
         meta["sweeps"] = snap
     if sresults:  # checked one by one at verify, apart from `tests`
@@ -6103,9 +6454,18 @@ def cmd_redgate(args):
 
 def cmd_verify(args):
     st = get_status()
-    if st not in ("Build", "Review"):
+    if st not in ("Build", "Review") and not (st == "Rework" and "test_cmd_targeted" in load_config()):
         die(f"status is {st}; verify runs in Build/Review")
-    sys.exit(0 if verify(fresh=args.fresh) else 1)
+    sys.exit(0 if verify(fresh=args.fresh, full=args.full, additional=args.test_file) else 1)
+
+
+def verification_rework(round_: int, reason: str) -> None:
+    """Record the attempted verdict and leave the candidate for another review round."""
+    set_block("verdict", f"**Verdict: FAIL** — {now()}  \n{reason}  \nReview round: {round_}")
+    write_status("Rework", reason)
+    record("harness: verdict fail by verification")
+    TEL.update(review_round=round_)
+    die(f"PASS refused: {reason}. Status → Rework")
 
 
 def cmd_verdict(args):
@@ -6174,6 +6534,8 @@ def cmd_verdict(args):
 
     extra = None
     if args.result == "pass":
+        cfg = load_config()
+        targeting = "test_cmd_targeted" in cfg
         problems = []
         if blocking:
             problems.append("unresolved Critical/High/Medium issues: " + ", ".join(blocking))
@@ -6185,7 +6547,7 @@ def cmd_verdict(args):
         unchecked = [a for a in acs(text) if a not in checked]
         if unchecked:
             problems.append("ACs not ticked in §11.1: " + ", ".join(unchecked))
-        unkept = unkept_probes(probes(), load_config(), check=True)
+        unkept = unkept_probes(probes(), cfg, check=True)
         if unkept:
             problems.append("saved probes not promoted or waived: " + ", ".join(unkept) + "; " + KEEP_HINT)
         if problems:
@@ -6194,14 +6556,14 @@ def cmd_verdict(args):
         changed, how = review_tree_changes()
         if changed:
             more = f" and {len(changed) - 20} more" if len(changed) > 20 else ""
+            if targeting and how != "error":
+                verification_rework(round_, f"candidate changed since Review began: {', '.join(changed[:20])}{more}")
             die(f"PASS refused: tracked files changed since Review began: {', '.join(changed[:20])}{more}. A reviewer "
                 "or sweeper must not change the work: restore them, or record FAIL so the implementer handles them "
                 "in Rework." + (" (compared by git tree: line endings and the exec bit were not checked)"
                                 if how == "git tree" else ""))
-        # Review is the final stage (issue #37): the verdict reuses the anchored verify pass on exactly this
-        # tree, or is refused, so nothing heavy runs after the review. `--fresh` is the explicit opt-in to
-        # running the suite here.
-        if not args.fresh and anchored_hit() is None:
+        # Legacy tasks still need their full verify pass before recording the verdict.
+        if not targeting and not args.fresh and anchored_hit() is None:
             why = LAST_REUSE_FAILURE or reuse_report(load_config())
             die("PASS refused: there is no passing `light-harness verify` on exactly this tree and configuration "
                 f"({why}), so the review didn't see what would be passed. Nothing was run. Re-run "
@@ -6209,14 +6571,28 @@ def cmd_verdict(args):
                 "(`verdict pass --fresh` runs the suite here instead).")
         # The final gate reuses the stored pass only if nothing in its key changed and the pass is anchored
         # in the audit trail (so a cache file written by other means runs fresh); `--fresh` always runs
-        if not verify(fresh=args.fresh, require_anchor=True):
+        verified = verify(fresh=args.fresh, require_anchor=True, final=targeting)
+        if not targeting and not verified:
             die("PASS refused: verification fails on the current tree")
         current = contract()
         if (get_status(current) != "Review" or review_round(current) != round_ or issue_rows(current) != rows
                 or plan_hash(current) != plan_hash(text) or (fus and review_approval()[0] != approval_sha)):
             die("PASS refused: the reviewed findings or approval changed; run verdict again")
+        if targeting:
+            changed, how = review_tree_changes()
+            if changed and how == "error":
+                die("PASS refused: the reviewed revision could not be checked")
+            if changed:
+                verification_rework(round_, f"candidate changed during verification: {', '.join(changed[:20])}")
+            if not verified and LAST_VERIFY.get("product_failure"):
+                verification_rework(round_, "approved regression verification failed (see §10 and suite output)")
+        if not verified:
+            die("PASS refused: verification fails on the current tree")
         # Everything passing now is the baseline for the next task built on this one
-        extra = {"baseline.json": baseline_json(f"verdict pass ({task_slug()})")[0]}
+        extra = {"baseline.json": baseline_json(f"verdict pass ({task_slug()})",
+                                                scoped=LAST_VERIFY.get("scope") == "scoped")[0]}
+        if targeting:
+            extra["verdict-verification.json"] = json.dumps(LAST_VERIFY, indent=2) + "\n"
     elif not unresolved:
         die("FAIL needs at least one unresolved issue in §11.2 so the implementer knows what to fix")
 
@@ -6391,7 +6767,9 @@ def main():
     s = sub.add_parser("redgate", help="run the red gate and lock the tests")
     s.add_argument("--allow-passing", metavar="REASON", default=""); s.set_defaults(f=cmd_redgate)
     s = sub.add_parser("verify", help="green gate + anti-gaming + anti-drift + traceability")
-    s.add_argument("--fresh", action="store_true", help="run the suite and the probes even if a passing run on "
+    s.add_argument("--full", action="store_true", help="verify the full configured suite")
+    s.add_argument("--test-file", action="append", default=[], help="add a test file to this targeted check")
+    s.add_argument("--fresh", action="store_true", help="run the full suite and the probes even if a passing run on "
                                                         "the same code can be reused")
     s.set_defaults(f=cmd_verify)
     s = sub.add_parser("verdict", help="record the review verdict (pass is gated)")

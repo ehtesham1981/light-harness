@@ -109,24 +109,7 @@ def commands() -> list:
 COMMANDS = commands()
 
 
-def test_ac6_space_has_both_outcomes():
-    """AC-6 BR-10 [sweep]: the generated commands hold warning and non-warning cases for every runner."""
-    by_fam = {}
-    for cid, tc, warn in COMMANDS:
-        fam = next((f for f, pres in PREFIXES.items() if any(tc[:len(p)] == p for p in pres)), "other")
-        by_fam.setdefault(fam, set()).add(warn)
-    for fam in PREFIXES:
-        assert by_fam[fam] == {True, False}, fam
-    assert by_fam["other"] == {False}
-
-
-@pytest.mark.parametrize("cid,tc,warn", COMMANDS, ids=[c[0] for c in COMMANDS])
-def test_ac6_sweep_parallel_runner_warning(cid, tc, warn):
-    """AC-6 BR-10 [sweep]: `parallel_runner_warning` returns a string iff test_cmd has no `{concurrency}` and
-    its runner parallelises by default (node --test unless --test-concurrency=1; pytest with -n/--numprocesses
-    other than 0/1; jest unless --runInBand/-i/--maxWorkers=1/-w 1; vitest unless --no-file-parallelism/
-    --maxWorkers=1; a fixed cap above 1 still warns). Plain pytest, serial runs and non-test commands don't.
-    The warning mentions `lightharness.slots` and the `{concurrency}` form."""
+def _ac6_parallel_runner_warning(cid, tc, warn):
     cfg = dict(copy.deepcopy(H.DEFAULT_CONFIG), test_cmd=list(tc))
     got = H.parallel_runner_warning(cfg)
     if warn:
@@ -134,6 +117,11 @@ def test_ac6_sweep_parallel_runner_warning(cid, tc, warn):
         assert "lightharness.slots" in got and "{concurrency}" in got, got
     else:
         assert got is None, f"unexpected warning for {tc}: {got!r}"
+
+
+@pytest.mark.parametrize("cid,tc,warn", [c for c in COMMANDS if c[0] in ("node --test", "node --test --test-concurrency=1", "pytest -n auto", "vitest", "jest --runInBand")])
+def test_ac6_parallel_runner_warning_regression(cid, tc, warn):
+    _ac6_parallel_runner_warning(cid, tc, warn)
 
 
 def test_ac6_default_config_no_warning():

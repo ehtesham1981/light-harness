@@ -19,7 +19,7 @@ Run `light-harness status --task <name>`.
 - Status **Build**: you're resuming. Continue from the first incomplete step below.
 - Anything else, or approval missing or invalid: stop and tell the human what's needed. Never approve on their behalf.
 
-If resuming from **Rework**, read every unresolved issue in §11.2 first. **Your work list is the defect classes those issues name** (their Class column), in addition to the plan, not the instances they list:
+If resuming from **Rework**, read every unresolved issue in §11.2 first. **Fix the defect classes in §11.2 and any final-verification failures recorded in §10 and §11.4.**
 - Fix the class. An issue's examples show where the class bites; other inputs of the same class must be fixed too.
 - Cover the defect class with representative boundary and failure cases. `verify` warns about a regression test whose inputs all come from its issue's text.
 - Before handing back, run `light-harness verify --task <name>`. It checks the approved sweeps due at this stage and the reviewer's saved probes. Check that the fix didn't open a new hole in the same rule.
@@ -37,10 +37,10 @@ On a `small` task (§1 `**Level:** small`), check also that each sweep follows i
 Create the minimal stubs from §8.2 (correct signatures, bodies raising `NotImplementedError`) in files within §8.1 scope, so tests import and fail on behaviour, not on collection errors. Write no logic yet.
 
 ### 3. Red gate
-Run `light-harness redgate --task <name>`. It checks AC traceability, approved sweep tags, regression failures on stubs and vacuous passes. Tests that already passed must keep passing in verification. The red gate locks tests and sweep files in the audit trail. New exploratory sweeps first run in their approved stage's `verify`. Legacy and `[in-suite]` Preservation sweeps that pass on stubs keeping the old code are listed when the test's own name contains `sweep` and its docstring or title holds `BR-n [sweep]`. With `test_cmd_files`, the red gate can run just this task's regression files. `verify` covers the full regression suite.
+Run `light-harness redgate --task <name>`. It checks AC traceability, approved sweep tags, regression failures on stubs and vacuous passes. Tests that already passed must keep passing in verification. The red gate locks tests and sweep files in the audit trail. New exploratory sweeps first run in their approved stage's `verify`. Legacy and `[in-suite]` Preservation sweeps that pass on stubs keeping the old code are listed when the test's own name contains `sweep` and its docstring or title holds `BR-n [sweep]`. With `test_cmd_files`, the red gate can run just this task's regression files. Verification follows the approved §8.4 regression scope.
 - If tests error on import, fix the **stubs**.
 - If a new test passes against the stubs, send it back to the test-author.
-- If the red gate warns that an existing test fails against the stubs, the stubs replaced working code. Keep that behaviour, because `verify` requires every existing test to pass again.
+- If the red gate warns that an existing test fails against the stubs, preserve the original behavior. Verification requires existing tests in the approved scope to pass.
 - Use `--allow-passing "<reason>"` only for a new test that legitimately passes on stubs (e.g. "input validation already handled by the framework"), and tell the human you did.
 
 ### 4. Implement the plan
@@ -51,12 +51,12 @@ Work through §8.3 step by step:
 - **Config is frozen.** If the suite only passes with capped concurrency, or needs a longer timeout, ask the human to edit `.tasks/<name>/.light-harness/config.json` and run `python "${CLAUDE_PLUGIN_ROOT}/scripts/harness.py" amend-config --task <name> --name "Full Name" --reason "..."` in their own terminal. It accepts only the runner's concurrency argument, `parallel` and timeouts (raised up to 3×); anything else needs re-approval.
 - No special-casing of example values, no test-runtime detection, no skips, no swallowed exceptions to force green.
 
-**Slow suites.** `redgate` (unless `test_cmd_files` scopes it to this task's test files) and `verify` run the project's whole suite, and may first wait for a machine-wide run slot while other tasks' suites run. When the suite takes more than a minute or two, run `redgate` and `verify` in the background (Bash `run_in_background`) and wait for the notification, or give the Bash call a `timeout` above the expected suite time. Don't let the tool kill a gate mid-run and retry in a loop: a killed run is cleaned up by the next one, but the work is lost. A suite past `suite_timeout` fails with exit 124.
+**Slow suites.** `redgate` (unless `test_cmd_files` scopes it to this task's test files) and full verification run the project's whole suite and may first wait for a machine-wide run slot while other tasks' suites run. When the suite takes more than a minute or two, run `redgate` and `verify` in the background (Bash `run_in_background`) and wait for the notification, or give the Bash call a `timeout` above the expected suite time. Don't let the tool kill a gate mid-run and retry in a loop: a killed run is cleaned up by the next one, but the work is lost. A suite past `suite_timeout` fails with exit 124.
 
 ### 5. Verify
 Run `light-harness verify --task <name>`. This checks:
-- **Red-gate integrity**: locked tests and protected files are byte-identical; every red-gate test now runs and passes, and so does every test that passed before the task (the baseline), in either red-gate mode. Renaming, deleting or skipping one of those fails `verify`.
-- **Green**: the full suite passes.
+- **Red-gate integrity**: locked tests and protected files are byte-identical. Every required test runs and passes, subject to permitted platform skips. Full verification checks the baseline as well.
+- **Green**: with `test_cmd_targeted`, plain `verify` runs the locked story tests and any approved scoped regression files. Add a file for this run with `--test-file <path>`. Tasks without targeting run full verification. Use `verify --full` or `verify --fresh` when you need full-suite evidence before Review.
 - **Anti-gaming**: no runtime sniffing, skips, or focus markers since approval; warns on broad exception handlers, coverage exclusions, mocks in implementation code, and comparisons against test literals.
 - **Anti-drift**: plan unchanged since approval; every changed file is in §8.1 scope or declared in §10.3.
 - Every AC still has a focused test and every approved sweep entry has a `[sweep]`-tagged test.
@@ -65,7 +65,7 @@ Run `light-harness verify --task <name>`. This checks:
 
 Fix every ✗ and re-run until it passes. For each ⚠, either fix it or explain it in §10.2 so the reviewer can judge it.
 
-A passing run of the suite and probes is reused for as long as the code, config, probes, gates, harness version and run environment stay exactly the same (however old it is), so `/task-review` and its `verdict pass` don't run them again for nothing. `verify` says when it reused a run (`cached, key <12 hex>`), `status` shows whether the next `verify` would, and `verify --fresh` always runs everything.
+A passing run of the suite and probes is reused for as long as the code, config, probes, gates, harness version and run environment stay exactly the same (however old it is), and the evidence covers the same verification scope. A full plan's final verdict needs full evidence on the reviewed revision. `verify` says when it reused a run (`cached, key <12 hex>`), `status` shows whether the next `verify` would, and `verify --fresh` always runs everything.
 
 ### 6. Record and hand off
 Fill §10.2 Implementation Notes: what each step delivered, how to run the result, known limitations, and the explanation for any ⚠. Commit any remaining work on the task branch (the contract isn't part of the branch). Then report to the human: steps completed, test count, verification result, deviations, and "Next: `/light-harness:task-review`".

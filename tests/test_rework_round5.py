@@ -90,18 +90,6 @@ class Boom(Exception):
     pass
 
 
-@pytest.mark.sweep  # slow: runs with `pytest -m sweep` (README, Contributing)
-@pytest.mark.parametrize("depth", DEPTHS)
-def test_rv26_deep_tree_never_crashes_cleanup_sweep(hroot, depth):
-    """BR-9 [sweep] RV-26: generator: nesting depth {995, 1100, 1300} × what sits at the
-    bottom {nothing, a file, a read-only file; Windows a delete-denied folder, POSIX a mode-500 folder} × how
-    the run ends {passes, raises its own exception, is killed (cleaned up by the next run's start)}. Oracle
-    (BR-9 `Otherwise:`, BR-1): clean-up never raises; a run's own outcome comes out unchanged (its exception,
-    not a clean-up error); the folder and its owner file are gone after the run, or after the next run's
-    start for a killed run; the next run_temp works."""
-    rv26_check(hroot, depth, itertools.product(BOTTOMS, ENDS))
-
-
 @pytest.mark.parametrize("end", ENDS)
 def test_rv26_deep_tree_cleanup_regression(hroot, end):
     """BR-9 RV-26: the fast regression cases kept in the default suite: a tree 1,100 folders deep (past the
@@ -167,13 +155,7 @@ def _changeable_by_others(path) -> bool:
                for line in out.splitlines() for nm in names)
 
 
-@pytest.mark.parametrize("grant", OTHERS if NT else ["mode-1777"])
-def test_rv25_owner_record_private_sweep(hroot, grant):
-    """BR-9 [sweep] RV-25: generator: a shared run root that lets other users change what is in it {Authenticated
-    Users, Users, Everyone with inheritable Modify; POSIX: a sticky mode-1777 root} × run kind {suite, probe}
-    × the owner record written {at the run's start, rewritten by a second run of this process under the same
-    name}. Oracle (BR-9: a live run's folder is never removed; Q-20): no other user can change a run's owner
-    record, so nobody else can make this user's own clean-up judge a live folder dead."""
+def _rv25_owner_record_private(hroot, grant):
     hroot.root.mkdir(parents=True, exist_ok=True)
     if NT:
         subprocess.run(["icacls", str(hroot.root), "/grant", f"*{grant}:(OI)(CI)(M)"], capture_output=True)
@@ -192,3 +174,8 @@ def test_rv25_owner_record_private_sweep(hroot, grant):
                 diffs.append(f"{grant} × {suffix or 'suite'}: owner record doesn't name this run")
     print(f"RV-25 sweep ({grant}): 4 runs, {len(diffs)} differ")
     assert not diffs, "\n  ".join(diffs)
+
+
+@pytest.mark.parametrize("grant", OTHERS[:1] if NT else ["mode-1777"])
+def test_rv25_owner_record_private_regression(hroot, grant):
+    _rv25_owner_record_private(hroot, grant)

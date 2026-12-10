@@ -319,20 +319,20 @@ def test_ac2_callers_pass_gate(fn, gate):
 
 
 def test_ac2_verify_times_tests_and_probes():
-    """AC-2 BR-1 (Q11): in verify() the miss/bypass branch runs run_tests(cfg) and run_probes(saved) inside
-    `with suite_timer(gate, cache, key) as run:` and sets run["rc"] = rc there; the gate is `review` while
-    the status is Review, else `verify`."""
+    """Time the full or targeted suite and the probes together with the actual scope and exit code."""
     tree = _fn_tree(harness.verify)
     withs = _suite_with(tree)
     assert len(withs) == 1
     node, item = withs[0]
-    assert ast.unparse(item.context_expr) == "suite_timer(gate, cache, key)"
+    assert ast.unparse(item.context_expr) == "suite_timer(gate, cache, key, scope=run_scope)"
     assert isinstance(item.optional_vars, ast.Name) and item.optional_vars.id == "run"
     body = ast.Module(body=node.body, type_ignores=[])
-    assert [ast.unparse(c) for c in _calls(body, "run_tests")] == ["run_tests(cfg)"]
+    assert [ast.unparse(c) for c in _calls(body, "run_tests")] == [
+        "run_tests(cfg)", "run_tests(dict(cfg, test_cmd_files=cfg['test_cmd_targeted']), files)",
+    ]
     assert [ast.unparse(c) for c in _calls(body, "run_probes")] == ["run_probes(saved)"]
     assert "run['rc'] = rc" in [ast.unparse(s) for s in node.body]
-    assert len(_calls(tree, "run_tests")) == 1 and len(_calls(tree, "run_probes")) == 1
+    assert len(_calls(tree, "run_tests")) == 2 and len(_calls(tree, "run_probes")) == 1
     gate_assigns = [n for n in ast.walk(tree) if isinstance(n, ast.Assign)
                     and any(isinstance(t, ast.Name) and t.id == "gate" for t in n.targets)]
     assert len(gate_assigns) == 1
@@ -343,14 +343,14 @@ def test_ac2_verify_times_tests_and_probes():
 
 # --- AC-3: the reuse hit record ----------------------------------------------------------------------
 def test_ac3_verify_records_hit():
-    """AC-3 BR-2 (Q14): verify()'s reuse branch records cache hit, duration 0, result pass, its key."""
+    """AC-3 BR-2 (Q14): verify() records a hit with zero duration, the key and its scope."""
     tree = _fn_tree(harness.verify)
     calls = _calls(tree, "record_suite_run")
     assert len(calls) == 1
     c = calls[0]
     assert [ast.unparse(a) for a in c.args] == ["gate"]
     kw = {k.arg: ast.unparse(k.value) for k in c.keywords}
-    assert kw == {"duration_s": "0", "result": "'pass'", "cache": "'hit'", "key": "key"}
+    assert kw == {"duration_s": "0", "result": "'pass'", "cache": "'hit'", "key": "key", "scope": "run_scope"}
     # it sits in the `if hit:` branch, not in the run branch
     ifs = [n for n in ast.walk(tree) if isinstance(n, ast.If) and ast.unparse(n.test) == "hit"
            and any(x is c for s in n.body for x in ast.walk(s))]

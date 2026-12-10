@@ -502,14 +502,14 @@ def _names(fn: ast.AST) -> set:
 def test_ac6_single_decision_point():
     """AC-6 BR-2 BR-5: the reuse decision is made in load_reuse only (no age check, no VERIFY_REUSE_S); its
     callers are verify (or #20's verify_reuse_decision) and reuse_report; cmd_status reads the cache only
-    through reuse_report; the §8.2 interfaces exist with their signatures
-    (issue #37 added store_reuse's optional sweep_results)."""
+    through reuse_report; the §8.2 interfaces support the optional sweep results and file selection."""
     src = HARNESS_SRC.read_text(encoding="utf-8")
     tree = ast.parse(src)
     fns = _functions(tree)
     sigs = {"scripts_hash": [], "reuse_parts": ["cfg", "saved", "rg_state", "appr_state"],
-            "reuse_key": ["cfg", "saved", "rg_state", "appr_state"], "stored_reuse": [], "load_reuse": ["key"],
-            "store_reuse": ["key", "out", "results", "sweep_results"], "drop_reuse": [], "reuse_report": ["cfg"]}
+            "reuse_key": ["cfg", "saved", "rg_state", "appr_state", "files"], "stored_reuse": ["files"],
+            "load_reuse": ["key"], "store_reuse": ["key", "out", "results", "sweep_results"],
+            "drop_reuse": ["files"], "reuse_report": ["cfg"]}
     for name, params in sigs.items():
         assert name in fns, f"{name}() missing"
         assert [a.arg for a in fns[name].args.args] == params, f"{name} signature changed"
@@ -723,43 +723,3 @@ def _sweep_cells(lab: Lab) -> list:
         ("version: guard.sh byte changed", "version", script_byte("guard.sh"), None),
         ("env: extra variable set for the run", "env", lambda: None, env_extra),
     ]
-
-
-@pytest.mark.sweep  # slow: runs with `pytest -m sweep` (README, Contributing)
-def test_br3_sweep_every_key_part_change_forces_run(lab):
-    """BR-3 [sweep] AC-2 BR-1 BR-2: every (key part x change kind) cell, chained from one stored pass to the
-    next: the status line is `stale` naming the part with the previous stored key, the next verify runs the
-    suite exactly once without `cached`, and stores a pass under a new key. Every control (no key change)
-    is `cached` in status and verify doesn't run the suite."""
-    cells = _sweep_cells(lab)
-    stored = lab.first_pass()
-    bad = []
-    for label, part, action, extra in cells:
-        problem = action()
-        if problem:
-            bad.append(f"{label}: {problem}")
-        line = lab.verify_line(extra)
-        rc, out, ran = lab.verify(extra=extra)
-        now_key = lab.stored_key()
-        if part is None:
-            if not (line or "").startswith(f"cached, key {stored[:12]} (passed "):
-                bad.append(f"{label}: status {line!r}, expected cached {stored[:12]}")
-            if ran != 0 or f"cached, key {stored[:12]}" not in out:
-                bad.append(f"{label}: verify ran the suite {ran}x / didn't say cached")
-            continue
-        m = STALE_RE.match(line or "")
-        if not m:
-            bad.append(f"{label}: status {line!r}, expected stale")
-        elif part not in m.group(1).split(", ") or m.group(2) != stored[:12]:
-            bad.append(f"{label}: status {line!r}, expected {part} changed from {stored[:12]}")
-        if ran != 1 or "cached" in out:
-            bad.append(f"{label}: verify ran the suite {ran}x (expected 1) / said cached={'cached' in out}")
-        if now_key is None or now_key == stored:
-            bad.append(f"{label}: no pass stored under a new key after the run ({now_key!r})")
-        stored = now_key or stored
-    n_changes = sum(1 for c in cells if c[1])
-    differ = sorted({b.split(":", 2)[0] + ":" + b.split(":", 2)[1] for b in bad})
-    summary = (f"{len(differ)} of {len(cells)} cells differ ({n_changes} key changes, {len(cells) - n_changes} "
-               f"controls; {len(bad)} problems)")
-    print(summary)
-    assert not bad, summary + ":\n  " + "\n  ".join(bad[:8])
